@@ -1,2 +1,5 @@
 .streamlit/secrets.toml
 __pycache__/
+# Local-only: Render hosting leftovers (config disables XSRF protection)
+.streamlit/config.toml
+render.yaml
