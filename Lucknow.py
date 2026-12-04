@@ -6,7 +6,6 @@ import re
 from datetime import datetime
 import calendar
 import altair as alt
-import streamlit.components.v1 as components
 
 # --- MUST BE THE FIRST STREAMLIT COMMAND ---
 st.set_page_config(page_title="Lucknow DSP Dashboard", layout="wide", initial_sidebar_state="collapsed")
@@ -131,9 +130,9 @@ def display_with_fixed_footer(df, show_closure=True):
     if 'Avg Closure Time (Days)' in df.columns:
         config['Avg Closure Time (Days)'] = st.column_config.NumberColumn(format="%.1f")
         
-    st.dataframe(body, use_container_width=True, column_config=config)
+    st.dataframe(body, width="stretch", column_config=config)
     st.markdown("⬇️ **Grand Total**") 
-    st.dataframe(total, use_container_width=True, column_config=config)
+    st.dataframe(total, width="stretch", column_config=config)
 
 def norm_key(value):
     """Normalise a lookup key: NBSP -> space, collapse whitespace, strip, lowercase.
@@ -817,6 +816,16 @@ def load_caaqm_points():
     return pts, msg
 
 
+def embed_html(html, height):
+    """Render a standalone HTML document (folium map, print script) in an iframe.
+    st.iframe replaces the deprecated st.components.v1.html; older Streamlit falls back."""
+    if hasattr(st, "iframe"):
+        st.iframe(html, height=height)
+    else:
+        import streamlit.components.v1 as components
+        components.html(html, height=height)
+
+
 def get_waqi_token():
     """WAQI token from Streamlit secrets (WAQI_TOKEN), else the environment. None if absent."""
     import os
@@ -956,7 +965,7 @@ def render_caaqm_aqi_panel(points):
     from html import escape
     hc1, hc2 = st.columns([5, 1])
     hc1.markdown("##### 🌫️ Live AQI at CAAQM Stations")
-    if hc2.button("🔄 Refresh AQI", key="caaqm_aqi_refresh", use_container_width=True):
+    if hc2.button("🔄 Refresh AQI", key="caaqm_aqi_refresh", width="stretch"):
         fetch_waqi_feed.clear()
         st.rerun()
 
@@ -1228,8 +1237,8 @@ def main():
     with c_title:
         st.markdown("Select a view from the sidebar (👈) to explore the data.")
     with c_btn:
-        if st.button("🖨️ Export PDF", use_container_width=True, type="primary"):
-            components.html("<script>window.parent.print();</script>", height=0)
+        if st.button("🖨️ Export PDF", width="stretch", type="primary"):
+            embed_html("<script>window.parent.print();</script>", height=1)
             
     st.markdown("---")
     
@@ -1259,12 +1268,12 @@ def main():
     
     for view in views:
         btn_type = "primary" if st.session_state.current_view == view else "secondary"
-        if st.sidebar.button(view, use_container_width=True, type=btn_type):
+        if st.sidebar.button(view, width="stretch", type=btn_type):
             st.session_state.current_view = view
             st.rerun()
 
     st.sidebar.markdown("---")
-    if st.sidebar.button("🔄 Refresh mapping sheets", use_container_width=True,
+    if st.sidebar.button("🔄 Refresh mapping sheets", width="stretch",
                          help="Re-reads the Category and Surveyor sheets immediately instead of "
                               "waiting for the 10-minute cache to expire."):
         load_dynamic_mappings.clear()
@@ -1380,7 +1389,7 @@ def main():
                                     tooltip=['Status', 'Count', '%']
                                 ).properties(height=320)
                                 
-                                st.altair_chart(pie, use_container_width=True)
+                                st.altair_chart(pie, width="stretch")
                                 pending_val = max(int(universe) - int(total_val), 0)
                                 st.markdown(
                                     f"<p style='text-align: center; font-weight: bold; margin-top: -15px;'>"
@@ -1590,7 +1599,7 @@ def main():
                                         labelLimit=0, columns=3, symbolSize=70, labelFontSize=11,
                                         orient='bottom', direction='horizontal'
                                     ).configure_axis(labelLimit=0)
-                                    st.altair_chart(bar, use_container_width=True)
+                                    st.altair_chart(bar, width="stretch")
 
                                     pivot = tidy.pivot_table(index='Category', columns='Status',
                                                              values='Count', aggfunc='sum', fill_value=0)
@@ -1617,7 +1626,7 @@ def main():
                                                 [pivot, pd.DataFrame([combined], index=[SHORT_TERM_LABEL])]
                                             )
                                     st.dataframe(
-                                        pivot, use_container_width=True,
+                                        pivot, width="stretch",
                                         column_config={"% Correct": st.column_config.NumberColumn(format="%.1f%%")}
                                     )
 
@@ -1655,12 +1664,12 @@ def main():
                                 if l1_sub.empty:
                                     st.caption("No L1 reasons recorded.")
                                 else:
-                                    st.dataframe(l1_sub, use_container_width=True, hide_index=True)
+                                    st.dataframe(l1_sub, width="stretch", hide_index=True)
                             with rc2:
                                 if l2_sub.empty:
                                     st.caption("No L2 reasons recorded.")
                                 else:
-                                    st.dataframe(l2_sub, use_container_width=True, hide_index=True)
+                                    st.dataframe(l2_sub, width="stretch", hide_index=True)
 
                         if subs_with_reasons == 0:
                             st.info(f"No quality-check reasons recorded for any subcategory under {chosen_cat}.")
@@ -1767,7 +1776,7 @@ def main():
                         
                         st.markdown("<br>", unsafe_allow_html=True)
                         st.markdown("##### 📂 Category-wise Breakdown")
-                        st.dataframe(body_df, use_container_width=True, column_config={"% Closure": st.column_config.NumberColumn(format="%.1f%%")})
+                        st.dataframe(body_df, width="stretch", column_config={"% Closure": st.column_config.NumberColumn(format="%.1f%%")})
 
                         st.markdown("<br>", unsafe_allow_html=True)
                         st.markdown("##### 🥧 Share of Tickets Raised by Category")
@@ -1792,11 +1801,11 @@ def main():
 
                             pc1, pc2 = st.columns([3, 2])
                             with pc1:
-                                st.altair_chart(cat_pie, use_container_width=True)
+                                st.altair_chart(cat_pie, width="stretch")
                             with pc2:
                                 st.dataframe(
                                     cat_dist[['Category', 'Tickets Raised', 'Share %']],
-                                    use_container_width=True, hide_index=True,
+                                    width="stretch", hide_index=True,
                                     column_config={"Share %": st.column_config.NumberColumn(format="%.1f%%")}
                                 )
                                 st.caption(f"Based on all {total_raised:,} tickets raised, regardless of status.")
@@ -1827,7 +1836,7 @@ def main():
 
                             rc1, rc2 = st.columns([3, 2])
                             with rc1:
-                                st.altair_chart(res_pie, use_container_width=True)
+                                st.altair_chart(res_pie, width="stretch")
                             with rc2:
                                 # Closure rate per category, so a big slice isn't mistaken for good performance
                                 res_table = res_dist[['Category', 'Tickets Resolved', 'Share %']].merge(
@@ -1838,7 +1847,7 @@ def main():
                                 ).round(1)
                                 st.dataframe(
                                     res_table[['Category', 'Tickets Resolved', 'Share %', '% Closure']],
-                                    use_container_width=True, hide_index=True,
+                                    width="stretch", hide_index=True,
                                     column_config={
                                         "Share %": st.column_config.NumberColumn(format="%.1f%%"),
                                         "% Closure": st.column_config.NumberColumn(format="%.1f%%")
@@ -1857,7 +1866,7 @@ def main():
                             zone_raised = df_processed.groupby(COL_ZONE).size().rename("Total Raised")
                             zone_closed = df_processed[df_processed['StatusBucket'].isin(RESOLVED_STATUSES)].groupby(COL_ZONE).size().rename("Total Closed")
                             zone_bar_df = pd.concat([zone_raised, zone_closed], axis=1).fillna(0).astype(int)
-                            st.bar_chart(zone_bar_df, use_container_width=True)
+                            st.bar_chart(zone_bar_df, width="stretch")
                         else:
                             st.info(f"⚠️ '{COL_ZONE}' column not found in data.")
                             
@@ -1874,7 +1883,7 @@ def main():
                                             )),
                             tooltip=['Status', 'Count']
                         ).properties(height=350)
-                        st.altair_chart(pie_chart, use_container_width=True)
+                        st.altair_chart(pie_chart, width="stretch")
 
                 elif st.session_state.current_view == "Subcategory Drill-Down":
                     st.subheader("🔍 Subcategory Drill-Down")
@@ -1964,7 +1973,7 @@ def main():
                         
                         st.dataframe(
                             out_df, 
-                            use_container_width=True,
+                            width="stretch",
                             column_config={
                                 "Before Image Link": st.column_config.ImageColumn("Before Image Preview"),
                                 "After Image Link": st.column_config.ImageColumn("After Image Preview")
@@ -2060,7 +2069,7 @@ def main():
                         # 1-based indexing for ranking
                         officer_summary.index = officer_summary.index + 1
                         
-                        st.dataframe(officer_summary, use_container_width=True)
+                        st.dataframe(officer_summary, width="stretch")
                     else:
                         st.info("No tickets found matching the selected filters.")
 
@@ -2102,7 +2111,7 @@ def main():
                         
                     if not age_df.empty:
                         st.markdown("##### 📊 Age-wise Summary")
-                        st.dataframe(generate_aging_summary(age_df, grouping_col), use_container_width=True)
+                        st.dataframe(generate_aging_summary(age_df, grouping_col), width="stretch")
                     else:
                         st.success("No unresolved tickets found for this category.")
                         
@@ -2166,7 +2175,7 @@ def main():
                         
                         st.dataframe(
                             out_age_df, 
-                            use_container_width=True,
+                            width="stretch",
                             column_config={
                                 "Before Image": st.column_config.ImageColumn("Before Image"),
                                 "Raised Date": st.column_config.DatetimeColumn("Raised Date", format="DD MMM YYYY, HH:mm")
@@ -2197,11 +2206,11 @@ def main():
                             table_df.index.name = "Month"
                             
                             total_row = pd.DataFrame([{'Tickets Raised': table_df['Tickets Raised'].sum(), 'Tickets Closed': table_df['Tickets Closed'].sum()}], index=['**TOTAL**'])
-                            st.dataframe(pd.concat([table_df, total_row]), use_container_width=True)
+                            st.dataframe(pd.concat([table_df, total_row]), width="stretch")
                             
                             chart_df = trend_df.copy()
                             chart_df.index = [f"{selected_year}-{str(int(m)).zfill(2)}" for m in chart_df.index]
-                            st.bar_chart(chart_df, use_container_width=True)
+                            st.bar_chart(chart_df, width="stretch")
                             
                             st.markdown("---")
                             st.markdown(f"**2. Average Closure Days by Subcategory ({selected_year})**")
@@ -2225,7 +2234,7 @@ def main():
                                     total_row_data = {calendar.month_abbr[m]: monthly_avgs.get(m, None) for m in range(1, 13)}
                                     total_row_data['Yearly Avg'] = closed_year_df['ClosureTimeDays'].mean().round(1)
                                     
-                                    st.dataframe(pd.concat([main_avg_pivot, pd.DataFrame([total_row_data], index=['**OVERALL AVG**'])]), use_container_width=True)
+                                    st.dataframe(pd.concat([main_avg_pivot, pd.DataFrame([total_row_data], index=['**OVERALL AVG**'])]), width="stretch")
                                     
                                     st.markdown("##### 🔍 Subcategory Drill-Down")
                                     for main_cat in sorted(closed_year_df['MainCategory'].unique()):
@@ -2237,13 +2246,13 @@ def main():
                                             sub_pivot = sub_pivot[range(1, 13)]
                                             sub_pivot.columns = [calendar.month_abbr[m] for m in range(1, 13)]
                                             sub_pivot['Yearly Avg'] = sub_df.groupby('Subcategory_Clean')['ClosureTimeDays'].mean().round(1)
-                                            st.dataframe(sub_pivot, use_container_width=True)
+                                            st.dataframe(sub_pivot, width="stretch")
                                     
                                     st.markdown("---")
                                     st.markdown("**3. Category-wise Average Closure Trend**")
                                     line_df = closed_year_df.groupby(['ResolvedMonth', 'MainCategory'])['ClosureTimeDays'].mean().unstack()
                                     line_df.index = [f"{selected_year}-{str(int(m)).zfill(2)}" for m in line_df.index]
-                                    st.line_chart(line_df, use_container_width=True)
+                                    st.line_chart(line_df, width="stretch")
                                 else:
                                     st.info("No closure time data available.")
                     else:
@@ -2293,8 +2302,8 @@ def main():
                                 "% of New Tickets Resolved": (custom_summary["Closed (Out of Raised)"].sum() / total_raised * 100) if total_raised > 0 else 0
                             }], index=["**TOTAL**"])
                             
-                            st.dataframe(pd.concat([custom_summary, total_row]), use_container_width=True, column_config={"% of New Tickets Resolved": st.column_config.NumberColumn(format="%.1f%%")})
-                            st.bar_chart(custom_summary[["Total Raised", "Total Closed", "Closed (Out of Raised)"]], use_container_width=True)
+                            st.dataframe(pd.concat([custom_summary, total_row]), width="stretch", column_config={"% of New Tickets Resolved": st.column_config.NumberColumn(format="%.1f%%")})
+                            st.bar_chart(custom_summary[["Total Raised", "Total Closed", "Closed (Out of Raised)"]], width="stretch")
                         else:
                             st.info("No data found for this specific combination.")
 
@@ -2362,8 +2371,8 @@ def main():
                                 "% Resolved Same Quarter": (quarter_summary["Resolved Same Quarter"].sum() / total_raised * 100) if total_raised > 0 else 0
                             }], index=["**TOTAL**"])
                             
-                            st.dataframe(pd.concat([quarter_summary, total_row]), use_container_width=True, column_config={"% Resolved Same Quarter": st.column_config.NumberColumn(format="%.1f%%")})
-                            st.bar_chart(quarter_summary[['Tickets Raised', 'Total Closed', 'Resolved Same Quarter']], use_container_width=True)
+                            st.dataframe(pd.concat([quarter_summary, total_row]), width="stretch", column_config={"% Resolved Same Quarter": st.column_config.NumberColumn(format="%.1f%%")})
+                            st.bar_chart(quarter_summary[['Tickets Raised', 'Total Closed', 'Resolved Same Quarter']], width="stretch")
                             
                         st.markdown("---")
                         st.markdown("##### 🚜 Category Gap Analysis Trend")
@@ -2388,8 +2397,8 @@ def main():
                                 sm_trend['Gap (Unresolved)'] = sm_trend['Tickets Raised'] - sm_trend['Closed Same Quarter']
                                 sm_trend['% Resolved Same Quarter'] = ((sm_trend['Closed Same Quarter'] / sm_trend['Tickets Raised']) * 100).fillna(0).round(1)
                                 
-                                st.dataframe(sm_trend, use_container_width=True, column_config={"% Resolved Same Quarter": st.column_config.NumberColumn(format="%.1f%%")})
-                                st.line_chart(sm_trend[['Tickets Raised', 'Closed Same Quarter']], use_container_width=True)
+                                st.dataframe(sm_trend, width="stretch", column_config={"% Resolved Same Quarter": st.column_config.NumberColumn(format="%.1f%%")})
+                                st.line_chart(sm_trend[['Tickets Raised', 'Closed Same Quarter']], width="stretch")
 
                 elif st.session_state.current_view == "Summary Report":
                     st.subheader("📄 DSP Program Status — Summary Report")
@@ -2425,12 +2434,12 @@ def main():
                             'Submit for Approval': 'Submit for approval', 'Pending': 'Tickets pending',
                             '% Closure': '% closure'
                         })
-                        st.dataframe(cat_display, use_container_width=True, hide_index=True,
+                        st.dataframe(cat_display, width="stretch", hide_index=True,
                                      column_config={"% closure": st.column_config.NumberColumn(format="%.2f%%")})
 
                         for category, zt in zone_tables.items():
                             st.markdown(f"#### {category} Ticket status")
-                            st.dataframe(_add_total_row(zt, 'Zone'), use_container_width=True, hide_index=True,
+                            st.dataframe(_add_total_row(zt, 'Zone'), width="stretch", hide_index=True,
                                          column_config={"% Closure": st.column_config.NumberColumn(format="%.2f%%")})
 
                         st.markdown("---")
@@ -2519,7 +2528,7 @@ def main():
                                     surveyor_pivot = pd.crosstab(index=top_surveyor_df[COL_CREATED].dt.month, columns=top_surveyor_df['Rationalised_Surveyor'], margins=True, margins_name='**TOTAL**')
                                     surveyor_pivot.index = surveyor_pivot.index.map(lambda val: calendar.month_abbr[int(val)] if str(val).isdigit() or isinstance(val, (int, float)) else val)
                                     surveyor_pivot.index.name = "Month"
-                                    st.dataframe(surveyor_pivot, use_container_width=True)
+                                    st.dataframe(surveyor_pivot, width="stretch")
                                 else:
                                     st.info(f"No mapped surveyor reached {min_tickets} ticket(s) in {surveyor_year}.")
                         
@@ -2577,7 +2586,7 @@ def main():
                                     dk2.metric("Tickets Raised", f"{len(dw_df):,}")
                                     dk3.metric("Days in Month", days_in_month)
 
-                                    st.dataframe(days_table, use_container_width=True)
+                                    st.dataframe(days_table, width="stretch")
 
                                     st.download_button(
                                         "⬇️ Download (CSV)",
@@ -2619,7 +2628,7 @@ def main():
                                 cat_counts = surv_filtered_df['MainCategory'].value_counts().reset_index()
                                 cat_counts.columns = ['Category', 'Tickets Raised']
                                 cat_counts.index = cat_counts.index + 1
-                                st.dataframe(cat_counts, use_container_width=True)
+                                st.dataframe(cat_counts, width="stretch")
                                 
                                 st.markdown(f"**Detailed Tickets ({len(surv_filtered_df)} found)**")
                                 raw_cols = [COL_TICKET_ID, COL_CREATED, COL_STATUS, COL_WARD, COL_ZONE, COL_BEFORE_IMG, COL_AFTER_IMG]
@@ -2630,7 +2639,7 @@ def main():
                                     COL_TICKET_ID: "Ticket Number", COL_CREATED: "Raised Date", COL_STATUS: "Status",
                                     COL_WARD: "Ward", COL_ZONE: "Zone", COL_BEFORE_IMG: "Before Image", COL_AFTER_IMG: "After Image"
                                 }
-                                st.dataframe(out_df.rename(columns=rename_mapping), use_container_width=True, column_config={"Before Image": st.column_config.ImageColumn("Before Image"), "After Image": st.column_config.ImageColumn("After Image"), "Raised Date": st.column_config.DatetimeColumn("Raised Date", format="DD MMM YYYY, HH:mm")})
+                                st.dataframe(out_df.rename(columns=rename_mapping), width="stretch", column_config={"Before Image": st.column_config.ImageColumn("Before Image"), "After Image": st.column_config.ImageColumn("After Image"), "Raised Date": st.column_config.DatetimeColumn("Raised Date", format="DD MMM YYYY, HH:mm")})
                             else:
                                 st.info("No tickets found for this surveyor in the selected date range.")
                                 
@@ -2650,7 +2659,7 @@ def main():
                                 schedule_summary = schedule_summary.sort_values('Next Survey Due Date', ascending=True).reset_index(drop=True)
                                 schedule_summary.index = schedule_summary.index + 1
                                 
-                                st.dataframe(schedule_summary, use_container_width=True, column_config={"Last Survey Date": st.column_config.DateColumn("Last Survey Date", format="DD MMM YYYY"), "Next Survey Due Date": st.column_config.DateColumn("Next Survey Due Date", format="DD MMM YYYY")})
+                                st.dataframe(schedule_summary, width="stretch", column_config={"Last Survey Date": st.column_config.DateColumn("Last Survey Date", format="DD MMM YYYY"), "Next Survey Due Date": st.column_config.DateColumn("Next Survey Due Date", format="DD MMM YYYY")})
                             else:
                                 st.warning("No ward data available for this zone.")
 
@@ -2767,7 +2776,7 @@ def main():
                                     try:
                                         map_html = build_caaqm_map_html(st_df, points, sel_station,
                                                                         aqi_by_station=aqi_by_station)
-                                        components.html(map_html, height=620)
+                                        embed_html(map_html, height=620)
                                         st.caption("🔴 Open · 🟠 Submit for Approval · 🟢 Resolved / Closed. "
                                                    "Click a dot for ticket details; use the layer box (top right) "
                                                    "to hide statuses.")
@@ -2800,7 +2809,7 @@ def main():
                                         COL_ZONE: "Zone", COL_WARD: "Ward"})
                                     out_df = out_df.sort_values(["CAAQM Station", "Distance (km)"]).reset_index(drop=True)
                                     out_df.index = out_df.index + 1
-                                    st.dataframe(out_df, use_container_width=True, column_config={
+                                    st.dataframe(out_df, width="stretch", column_config={
                                         "Raised Date": st.column_config.DatetimeColumn("Raised Date", format="DD MMM YYYY")})
                                     safe_name = re.sub(r'[^A-Za-z0-9]+', '_', sel_station).strip('_').lower()
                                     st.download_button(
