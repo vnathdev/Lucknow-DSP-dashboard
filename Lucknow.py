@@ -1,5 +1,6 @@
 import streamlit as st
 import pandas as pd
+import numpy as np
 import io
 import re
 from datetime import datetime
@@ -24,6 +25,8 @@ COL_BEFORE_IMG  = "Before Photo Link"
 COL_AFTER_IMG   = "After Photo Link"
 COL_SURVEYOR    = "User Name"
 COL_ASSIGNED    = "Assigned User Name"
+COL_LAT         = "Latitude"
+COL_LON         = "Longitude"
 
 # --- Google Sheet URLs (Converted to CSV export links) ---
 SUBCAT_MAPPING_URL = "https://docs.google.com/spreadsheets/d/1R7NnhOQNibQtAI6OnUjvg8BtZ-SZGRKcIHi0f_qRM68/export?format=csv&gid=2005007155"
@@ -32,6 +35,9 @@ QC_SHEET_URL = (
     "https://docs.google.com/spreadsheets/d/e/2PACX-1vRuBQ0mhHm-JkKIymtE7gRHARPGRS3B6evvAq88Qv1"
     "xRJGtBAtztWJ0EjIpSs75mW5kKattUbaHwNfV/pub?gid=940031451&single=true&output=csv"
 )
+# CAAQM stations: name (header 'CAAQM'), 'Lat', 'Long' - found by header, not position.
+CAAQM_POINTS_URL = "https://docs.google.com/spreadsheets/d/1R7NnhOQNibQtAI6OnUjvg8BtZ-SZGRKcIHi0f_qRM68/export?format=csv&gid=1921137784"
+CAAQM_RADIUS_KM = 3.0
 
 # --- Status Buckets for Lucknow ---
 STATUS_COLUMNS = ["Open", "Submit for Approval", "Resolved", "Closed / Complied"]
@@ -753,6 +759,126 @@ def build_detailed_pdf(cat_table, zone_tables, report_date, city_name="Lucknow N
     return buffer.getvalue()
 
 @st.cache_data(ttl=600)
+def load_caaqm_points():
+    """Read the CAAQM station sheet. Returns (points_df[Station, Lat, Lon], problem_message).
+    Columns are found by header: name = 'CAAQM' (else first column), 'Lat...', 'Lon/Long/Lng...'."""
+    try:
+        raw = pd.read_csv(CAAQM_POINTS_URL)
+    except Exception as e:
+        return pd.DataFrame(columns=['Station', 'Lat', 'Lon']), f"Could not read the CAAQM station sheet: {e}"
+
+    heads = {c: norm_key(c) for c in raw.columns}
+    name_col = next((c for c, h in heads.items() if 'caaqm' in h), raw.columns[0] if len(raw.columns) else None)
+    lat_col = next((c for c, h in heads.items() if h.startswith('lat')), None)
+    lon_col = next((c for c, h in heads.items() if h.startswith(('lon', 'lng'))), None)
+    if name_col is None or lat_col is None or lon_col is None:
+        return (pd.DataFrame(columns=['Station', 'Lat', 'Lon']),
+                f"CAAQM station sheet needs a name column ('CAAQM'), a 'Lat' column and a 'Long' column; "
+                f"found headers: {', '.join(map(str, raw.columns))}")
+
+    pts = pd.DataFrame({
+        'Station': raw[name_col].astype(str).str.replace(' ', ' ').str.strip(),
+        'Lat': pd.to_numeric(raw[lat_col], errors='coerce'),
+        'Lon': pd.to_numeric(raw[lon_col], errors='coerce'),
+    })
+    pts = pts[~pts['Station'].str.lower().isin(['', 'nan', 'none'])]
+    bad = pts[pts['Lat'].isna() | pts['Lon'].isna()]
+    pts = pts.dropna(subset=['Lat', 'Lon']).reset_index(drop=True)
+    msg = None
+    if not bad.empty:
+        msg = "Skipped CAAQM station(s) with missing/invalid coordinates: " + ", ".join(bad['Station'])
+    if pts.empty:
+        msg = (msg + ". " if msg else "") + "No usable CAAQM stations found in the sheet."
+    return pts, msg
+
+
+def tag_caaqm_tickets(df, points, radius_km=CAAQM_RADIUS_KM):
+    """Return one row per (ticket, station) pair where the ticket lies within radius_km of the
+    station, with columns CAAQM_Station, Distance_km, Nearest (True for the closest station).
+    Also returns the count of tickets that have no usable coordinates."""
+    lat = pd.to_numeric(df[COL_LAT], errors='coerce')
+    lon = pd.to_numeric(df[COL_LON], errors='coerce')
+    # 0/0 or out-of-range values are app placeholders, not real locations
+    valid = lat.between(-90, 90) & lon.between(-180, 180) & ~((lat == 0) & (lon == 0))
+    no_coords = int((~valid).sum())
+
+    base = df[valid]
+    lat_r = np.radians(lat[valid].to_numpy(dtype=float))[:, None]
+    lon_r = np.radians(lon[valid].to_numpy(dtype=float))[:, None]
+    plat = np.radians(points['Lat'].to_numpy(dtype=float))[None, :]
+    plon = np.radians(points['Lon'].to_numpy(dtype=float))[None, :]
+    # Haversine great-circle distance, km
+    a = (np.sin((plat - lat_r) / 2) ** 2
+         + np.cos(lat_r) * np.cos(plat) * np.sin((plon - lon_r) / 2) ** 2)
+    dist = 2 * 6371.0088 * np.arcsin(np.sqrt(np.clip(a, 0, 1)))
+
+    rows, cols = np.nonzero(dist <= radius_km)
+    if len(rows) == 0:
+        empty = base.iloc[0:0].copy()
+        empty['CAAQM_Station'] = pd.Series(dtype=object)
+        empty['Distance_km'] = pd.Series(dtype=float)
+        empty['Nearest'] = pd.Series(dtype=bool)
+        return empty, no_coords
+
+    out = base.iloc[rows].copy()
+    out['CAAQM_Station'] = points['Station'].to_numpy()[cols]
+    out['Distance_km'] = dist[rows, cols].round(2)
+    out['Nearest'] = cols == dist[rows].argmin(axis=1)
+    return out, no_coords
+
+
+CAAQM_STATUS_COLOURS = {
+    "Open": "#D7263D",
+    "Submit for Approval": "#F29E00",
+    "Resolved": "#2E9E5B",
+    "Closed / Complied": "#1B6B3A",
+}
+
+
+def build_caaqm_map_html(tickets, points, selected_station="All Stations", radius_km=CAAQM_RADIUS_KM):
+    """OpenStreetMap (folium) map: station markers + radius circles, tickets as dots coloured
+    by status, one toggleable layer per status. Returns standalone HTML."""
+    import folium
+    from html import escape
+
+    show_pts = points if selected_station == "All Stations" else points[points['Station'] == selected_station]
+    centre = [show_pts['Lat'].mean(), show_pts['Lon'].mean()]
+    fmap = folium.Map(location=centre, zoom_start=14 if len(show_pts) == 1 else 12,
+                      tiles="OpenStreetMap", control_scale=True)
+
+    for p in show_pts.itertuples():
+        folium.Circle([p.Lat, p.Lon], radius=radius_km * 1000, color="#1F4E79", weight=2,
+                      fill=True, fill_opacity=0.05, tooltip=f"{p.Station} ({radius_km:g} km)").add_to(fmap)
+        folium.Marker([p.Lat, p.Lon], tooltip=escape(p.Station),
+                      icon=folium.Icon(color="darkblue", icon="cloud")).add_to(fmap)
+
+    lat = pd.to_numeric(tickets[COL_LAT], errors='coerce')
+    lon = pd.to_numeric(tickets[COL_LON], errors='coerce')
+    def cell(row, col):
+        v = row.get(col, "")
+        return "" if pd.isna(v) else escape(str(v))
+
+    for status, colour in CAAQM_STATUS_COLOURS.items():
+        sub = tickets[tickets['StatusBucket'] == status]
+        if sub.empty:
+            continue
+        layer = folium.FeatureGroup(name=f"{status} ({len(sub):,})")
+        for idx, row in sub.iterrows():
+            created = row.get(COL_CREATED)
+            created_s = created.strftime('%d %b %Y') if pd.notna(created) else ""
+            popup = (f"<b>{cell(row, COL_TICKET_ID)}</b><br>{cell(row, 'Subcategory_Clean')}<br>"
+                     f"Status: {escape(status)}<br>Raised: {created_s}<br>"
+                     f"{cell(row, COL_WARD)} · {cell(row, COL_ZONE)}<br>"
+                     f"{cell(row, 'CAAQM_Station')} - {cell(row, 'Distance_km')} km")
+            folium.CircleMarker([lat[idx], lon[idx]], radius=5, color=colour, weight=1,
+                                fill=True, fill_color=colour, fill_opacity=0.8,
+                                popup=folium.Popup(popup, max_width=280)).add_to(layer)
+        layer.add_to(fmap)
+    folium.LayerControl(collapsed=False).add_to(fmap)
+    return fmap.get_root().render()
+
+
+@st.cache_data(ttl=600)
 def process_data(df, cat_map, surv_map):
     """The mappings are passed IN (not fetched inside) so that they form part of the
     cache key - otherwise editing a Google Sheet never invalidates the cached result
@@ -888,7 +1014,8 @@ def main():
         "Quarterly Performance (FY)",
         "Surveyor Performance",
         "Summary Report",
-        "Quality Check Status"
+        "Quality Check Status",
+        "CAAQM Focus Survey"
     ]
     
     for view in views:
@@ -902,6 +1029,7 @@ def main():
                          help="Re-reads the Category and Surveyor sheets immediately instead of "
                               "waiting for the 10-minute cache to expire."):
         load_dynamic_mappings.clear()
+        load_caaqm_points.clear()
         process_data.clear()
         st.rerun()
 
@@ -2286,6 +2414,145 @@ def main():
                                 st.dataframe(schedule_summary, use_container_width=True, column_config={"Last Survey Date": st.column_config.DateColumn("Last Survey Date", format="DD MMM YYYY"), "Next Survey Due Date": st.column_config.DateColumn("Next Survey Due Date", format="DD MMM YYYY")})
                             else:
                                 st.warning("No ward data available for this zone.")
+
+                elif st.session_state.current_view == "CAAQM Focus Survey":
+                    st.subheader("🎯 CAAQM Focus Survey")
+                    st.caption(f"Tickets located within {CAAQM_RADIUS_KM:g} km of each CAAQM station "
+                               f"(stations read from the CAAQM tab of the mapping sheet).")
+
+                    points, pts_msg = load_caaqm_points()
+                    missing = [c for c in (COL_LAT, COL_LON) if c not in df_processed.columns]
+                    if pts_msg:
+                        st.warning(f"⚠️ {pts_msg}")
+                    if missing:
+                        st.error(f"❌ This view needs the column(s) {', '.join(missing)} in the uploaded data "
+                                 f"(ticket latitude / longitude).")
+                    elif points.empty:
+                        st.error("❌ No CAAQM stations available - check the CAAQM tab of the mapping sheet.")
+                    else:
+                        # --- Filters ---
+                        fc1, fc2 = st.columns([2, 1])
+                        with fc1:
+                            min_d = df_processed[COL_CREATED].min()
+                            max_d = df_processed[COL_CREATED].max()
+                            caaqm_dates = st.date_input(
+                                "Raised between", value=(min_d.date(), max_d.date()),
+                                min_value=min_d.date(), max_value=max_d.date(), key="caaqm_dates")
+                        with fc2:
+                            caaqm_overlap = st.radio(
+                                "Ticket inside two circles", ["Nearest station only", "Every station"],
+                                key="caaqm_overlap",
+                                help="Some circles overlap. 'Nearest station only' counts each ticket once; "
+                                     "'Every station' counts it under each circle it falls in, so the station "
+                                     "rows can add up to more than the unique-ticket total.")
+
+                        c_df = df_processed
+                        if isinstance(caaqm_dates, (list, tuple)) and len(caaqm_dates) == 2:
+                            c_df = c_df[(c_df[COL_CREATED].dt.date >= caaqm_dates[0]) &
+                                        (c_df[COL_CREATED].dt.date <= caaqm_dates[1])]
+
+                        pairs, no_coords = tag_caaqm_tickets(c_df, points)
+                        overlap_n = int(pairs.index[pairs.index.duplicated()].nunique())
+                        in_df = pairs if caaqm_overlap == "Every station" else pairs[pairs['Nearest']]
+
+                        m1, m2, m3, m4 = st.columns(4)
+                        m1.metric("Tickets in period", f"{len(c_df):,}")
+                        m2.metric("Inside a CAAQM circle", f"{pairs.index.nunique():,}")
+                        m3.metric("In overlapping circles", f"{overlap_n:,}")
+                        m4.metric("No usable coordinates", f"{no_coords:,}")
+                        if no_coords:
+                            st.caption(f"⚠️ {no_coords:,} ticket(s) have blank, zero or invalid "
+                                       f"{COL_LAT}/{COL_LON} and could not be placed.")
+
+                        if in_df.empty:
+                            st.info("No tickets fall within any CAAQM circle for this period.")
+                        else:
+                            # --- 1. Station summary ---
+                            st.markdown("##### 📍 Tickets by CAAQM Station")
+                            station_tbl = generate_pivot_summary(in_df, 'CAAQM_Station', "ALL STATIONS TOTAL", show_avg_time=True)
+                            # Keep stations in sheet order, and show stations with zero tickets too
+                            body = station_tbl.iloc[:-1].reindex(points['Station'])
+                            count_cols = [c for c in body.columns if c != 'Avg Closure Time (Days)']
+                            body[count_cols] = body[count_cols].fillna(0)
+                            station_tbl = pd.concat([body, station_tbl.iloc[[-1]]])
+                            station_tbl.index.name = 'CAAQM Station'
+                            display_with_fixed_footer(station_tbl)
+                            if caaqm_overlap == "Every station" and overlap_n:
+                                st.caption("Total row counts a ticket once per circle it falls in.")
+
+                            # --- 2. Drill-down per station ---
+                            st.markdown("<br>", unsafe_allow_html=True)
+                            st.markdown("##### 📋 Station Drill-Down")
+                            dc1, dc2, dc3 = st.columns([2, 1, 2])
+                            with dc1:
+                                sel_station = st.selectbox("Select CAAQM Station",
+                                                           ["All Stations"] + points['Station'].tolist(), key="caaqm_station")
+                            with dc2:
+                                sel_cat = st.selectbox("Main Category", ["All"] + main_categories, key="caaqm_cat")
+                            with dc3:
+                                sel_status = st.multiselect("Status", STATUS_COLUMNS, default=STATUS_COLUMNS,
+                                                            key="caaqm_status",
+                                                            help="Leave all selected to see every ticket.")
+
+                            st_df = in_df if sel_station == "All Stations" else in_df[in_df['CAAQM_Station'] == sel_station]
+                            if sel_station == "All Stations":
+                                # one row per ticket, so a ticket in two circles isn't double counted here
+                                st_df = st_df[~st_df.index.duplicated()]
+                            if sel_cat != "All":
+                                st_df = st_df[st_df['MainCategory'] == sel_cat]
+                            st_df = st_df[st_df['StatusBucket'].isin(sel_status)]
+
+                            if not sel_status:
+                                st.warning("Select at least one status.")
+                            elif st_df.empty:
+                                st.warning("No tickets for this selection.")
+                            else:
+                                tab_map, tab_sub, tab_zone, tab_ward, tab_list = st.tabs(
+                                    ["🗺️ Map", "By Subcategory", "By Zone", "By Ward", "Ticket List"])
+                                with tab_map:
+                                    try:
+                                        map_html = build_caaqm_map_html(st_df, points, sel_station)
+                                        components.html(map_html, height=620)
+                                        st.caption("🔴 Open · 🟠 Submit for Approval · 🟢 Resolved / Closed. "
+                                                   "Click a dot for ticket details; use the layer box (top right) "
+                                                   "to hide statuses.")
+                                    except ImportError:
+                                        st.error("❌ The map needs the `folium` package - add it to requirements.txt.")
+                                with tab_sub:
+                                    display_with_fixed_footer(generate_pivot_summary(
+                                        st_df, 'Subcategory_Clean', f"{sel_station} Total", show_avg_time=True))
+                                with tab_zone:
+                                    if COL_ZONE in st_df.columns:
+                                        zt = generate_pivot_summary(st_df, COL_ZONE, f"{sel_station} Total", show_avg_time=True)
+                                        body = zt.iloc[:-1]
+                                        body = body.loc[sorted(body.index, key=_natural_zone_key)]
+                                        display_with_fixed_footer(pd.concat([body, zt.iloc[[-1]]]))
+                                    else:
+                                        st.error(f"Column '{COL_ZONE}' is missing from the uploaded data.")
+                                with tab_ward:
+                                    if COL_WARD in st_df.columns:
+                                        display_with_fixed_footer(generate_pivot_summary(
+                                            st_df, COL_WARD, f"{sel_station} Total", show_avg_time=True))
+                                    else:
+                                        st.error(f"Column '{COL_WARD}' is missing from the uploaded data.")
+                                with tab_list:
+                                    list_cols = [COL_TICKET_ID, 'CAAQM_Station', 'Distance_km', COL_CREATED, COL_STATUS,
+                                                 'MainCategory', 'Subcategory_Clean', COL_ZONE, COL_WARD, COL_LAT, COL_LON]
+                                    out_df = st_df[[c for c in list_cols if c in st_df.columns]].rename(columns={
+                                        COL_TICKET_ID: "Ticket Number", 'CAAQM_Station': "CAAQM Station",
+                                        'Distance_km': "Distance (km)", COL_CREATED: "Raised Date", COL_STATUS: "Status",
+                                        'MainCategory': "Category", 'Subcategory_Clean': "Subcategory",
+                                        COL_ZONE: "Zone", COL_WARD: "Ward"})
+                                    out_df = out_df.sort_values(["CAAQM Station", "Distance (km)"]).reset_index(drop=True)
+                                    out_df.index = out_df.index + 1
+                                    st.dataframe(out_df, use_container_width=True, column_config={
+                                        "Raised Date": st.column_config.DatetimeColumn("Raised Date", format="DD MMM YYYY")})
+                                    safe_name = re.sub(r'[^A-Za-z0-9]+', '_', sel_station).strip('_').lower()
+                                    st.download_button(
+                                        "⬇️ Download tickets (CSV)",
+                                        data=out_df.to_csv(index=False).encode('utf-8-sig'),
+                                        file_name=f"caaqm_{safe_name}_tickets.csv",
+                                        mime="text/csv", key="caaqm_dl")
 
             except Exception as e:
                 st.error(f"❌ Error: {str(e)}")
