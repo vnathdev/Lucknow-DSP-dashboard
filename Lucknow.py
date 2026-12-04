@@ -38,6 +38,24 @@ QC_SHEET_URL = (
 # CAAQM stations: name (header 'CAAQM'), 'Lat', 'Long' - found by header, not position.
 CAAQM_POINTS_URL = "https://docs.google.com/spreadsheets/d/1R7NnhOQNibQtAI6OnUjvg8BtZ-SZGRKcIHi0f_qRM68/export?format=csv&gid=1921137784"
 CAAQM_RADIUS_KM = 2.0
+# Live AQI per station comes from the aqicn.org (WAQI) API. Token: Streamlit secret WAQI_TOKEN.
+# Each station's aqicn page link sits in the CAAQM tab (column found by content: 'aqicn.org').
+WAQI_API_BASE = "https://api.waqi.info/feed/"
+WAQI_CACHE_SECONDS = 900
+WAQI_STALE_HOURS = 3        # older than this: shown with a warning
+WAQI_OFFLINE_HOURS = 48     # older than this: treated as offline, no AQI shown
+WAQI_MAX_OFFSET_KM = 1.0    # WAQI station further than this from the sheet's Lat/Long gets flagged
+# US EPA AQI bands (the scale aqicn.org publishes): upper bound, label, background, text colour
+US_AQI_BANDS = [
+    (50, "Good", "#00E400", "#16202A"),
+    (100, "Moderate", "#FFFF00", "#16202A"),
+    (150, "Unhealthy for Sensitive Groups", "#FF7E00", "#16202A"),
+    (200, "Unhealthy", "#FF0000", "#FFFFFF"),
+    (300, "Very Unhealthy", "#8F3F97", "#FFFFFF"),
+    (float('inf'), "Hazardous", "#7E0023", "#FFFFFF"),
+]
+WAQI_POLLUTANT_LABELS = {"pm25": "PM2.5", "pm10": "PM10", "no2": "NO₂", "so2": "SO₂",
+                         "o3": "O₃", "co": "CO", "nh3": "NH₃"}
 
 # --- Status Buckets for Lucknow ---
 STATUS_COLUMNS = ["Open", "Submit for Approval", "Resolved", "Closed / Complied"]
@@ -776,10 +794,17 @@ def load_caaqm_points():
                 f"CAAQM station sheet needs a name column ('CAAQM'), a 'Lat' column and a 'Long' column; "
                 f"found headers: {', '.join(map(str, raw.columns))}")
 
+    # aqicn.org link column: found by content, not header (headers in these sheets drift)
+    link_hits = {c: raw[c].astype(str).str.contains('aqicn.org', case=False, regex=False).sum()
+                 for c in raw.columns}
+    link_col = max(link_hits, key=link_hits.get) if link_hits and max(link_hits.values()) > 0 else None
+
     pts = pd.DataFrame({
         'Station': raw[name_col].astype(str).str.replace(' ', ' ').str.strip(),
         'Lat': pd.to_numeric(raw[lat_col], errors='coerce'),
         'Lon': pd.to_numeric(raw[lon_col], errors='coerce'),
+        'AQI_Link': (raw[link_col].fillna("").astype(str).str.strip()
+                     if link_col is not None else ""),
     })
     pts = pts[~pts['Station'].str.lower().isin(['', 'nan', 'none'])]
     bad = pts[pts['Lat'].isna() | pts['Lon'].isna()]
@@ -790,6 +815,210 @@ def load_caaqm_points():
     if pts.empty:
         msg = (msg + ". " if msg else "") + "No usable CAAQM stations found in the sheet."
     return pts, msg
+
+
+def get_waqi_token():
+    """WAQI token from Streamlit secrets (WAQI_TOKEN), else the environment. None if absent."""
+    import os
+    try:
+        tok = st.secrets.get("WAQI_TOKEN")
+    except Exception:          # no secrets.toml at all
+        tok = None
+    tok = tok or os.environ.get("WAQI_TOKEN")
+    return str(tok).strip() if tok else None
+
+
+def waqi_target_from_link(link):
+    """aqicn.org page link -> WAQI feed target. Handles
+    https://aqicn.org/city/india/lucknow/talkatora/hi/  -> 'india/lucknow/talkatora'
+    https://aqicn.org/station/@13720/                   -> '@13720'
+    Returns None if the link isn't a usable aqicn link."""
+    m = re.search(r'aqicn\.org/(.+)', str(link or ""), flags=re.I)
+    if not m:
+        return None
+    parts = [p for p in m.group(1).split('?')[0].split('#')[0].split('/') if p]
+    if parts and parts[0].lower() in ('city', 'station'):
+        parts = parts[1:]
+    # trailing language segment, e.g. /hi/, /en/, /zh-cn/
+    if len(parts) > 1 and re.fullmatch(r'[a-z]{2}(-[a-z]{2,4})?', parts[-1].lower()):
+        parts = parts[:-1]
+    at = next((p for p in parts if p.startswith('@')), None)
+    if at:
+        return at
+    return '/'.join(parts) if parts else None
+
+
+@st.cache_data(ttl=WAQI_CACHE_SECONDS, show_spinner=False)
+def fetch_waqi_feed(target, token):
+    """One WAQI feed call. Returns (data_dict, error_message)."""
+    import json
+    import urllib.request
+    import urllib.parse
+    url = f"{WAQI_API_BASE}{urllib.parse.quote(target, safe='/@:;.-_')}/?token={urllib.parse.quote(token)}"
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "dsp-dashboard"}),
+                                    timeout=15) as r:
+            payload = json.loads(r.read().decode('utf-8'))
+    except Exception as e:
+        return None, f"request failed ({e})"
+    if payload.get('status') != 'ok' or not isinstance(payload.get('data'), dict):
+        return None, f"WAQI returned: {payload.get('data') or payload.get('status')}"
+    return payload['data'], None
+
+
+def us_aqi_band(aqi):
+    """(label, background, text colour) for a US EPA AQI value."""
+    for upper, label, bg, fg in US_AQI_BANDS:
+        if aqi <= upper:
+            return label, bg, fg
+    return US_AQI_BANDS[-1][1:]
+
+
+def _haversine_km(lat1, lon1, lat2, lon2):
+    p1, p2 = np.radians(lat1), np.radians(lat2)
+    a = (np.sin((p2 - p1) / 2) ** 2
+         + np.cos(p1) * np.cos(p2) * np.sin(np.radians(lon2 - lon1) / 2) ** 2)
+    return float(2 * 6371.0088 * np.arcsin(np.sqrt(min(max(a, 0.0), 1.0))))
+
+
+def load_caaqm_aqi(points, token):
+    """Latest WAQI reading per CAAQM station, one dict per sheet row (sheet order).
+    Uses the row's aqicn link; falls back to WAQI's nearest station to the row's Lat/Long."""
+    now = pd.Timestamp.now(tz='Asia/Kolkata')
+    out = []
+    for p in points.itertuples():
+        rec = {'Station': p.Station, 'Link': getattr(p, 'AQI_Link', '') or '', 'AQI': None,
+               'Band': None, 'Bg': '#E4E4DE', 'Fg': '#16202A', 'Dominant': None, 'PM25': None,
+               'PM10': None, 'Updated': None, 'AgeHours': None, 'State': 'error', 'Notes': [],
+               'WAQI_Name': None}
+        target = waqi_target_from_link(rec['Link'])
+        if target is None:
+            target = f"geo:{p.Lat};{p.Lon}"
+            rec['Notes'].append("no aqicn link in the sheet - using WAQI's nearest station")
+        data, err = fetch_waqi_feed(target, token)
+        if err:
+            rec['Notes'].append(err)
+            out.append(rec)
+            continue
+
+        city = data.get('city') or {}
+        rec['WAQI_Name'] = city.get('name')
+        if not rec['Link'] and city.get('url'):
+            rec['Link'] = city['url']
+        geo = city.get('geo') or []
+        if len(geo) == 2:
+            try:
+                off = _haversine_km(p.Lat, p.Lon, float(geo[0]), float(geo[1]))
+                if off > WAQI_MAX_OFFSET_KM:
+                    rec['Notes'].append(f"WAQI station '{rec['WAQI_Name']}' is {off:.1f} km from the "
+                                        f"sheet's coordinates - check the link")
+            except (TypeError, ValueError):
+                pass
+
+        iso = (data.get('time') or {}).get('iso')
+        try:
+            ts = pd.Timestamp(iso).tz_convert('Asia/Kolkata') if iso else None
+        except (ValueError, TypeError):
+            ts = None
+        rec['Updated'] = ts
+        rec['AgeHours'] = (now - ts).total_seconds() / 3600 if ts is not None else None
+
+        aqi = pd.to_numeric(data.get('aqi'), errors='coerce')   # '-' when the station is down
+        if pd.isna(aqi) or rec['AgeHours'] is None or rec['AgeHours'] > WAQI_OFFLINE_HOURS:
+            rec['State'] = 'offline'
+            out.append(rec)
+            continue
+
+        rec['AQI'] = int(round(float(aqi)))
+        rec['Band'], rec['Bg'], rec['Fg'] = us_aqi_band(rec['AQI'])
+        dom = data.get('dominentpol')     # sic - WAQI's spelling
+        rec['Dominant'] = WAQI_POLLUTANT_LABELS.get(dom, dom.upper() if dom else None)
+        iaqi = data.get('iaqi') or {}
+        rec['PM25'] = (iaqi.get('pm25') or {}).get('v')
+        rec['PM10'] = (iaqi.get('pm10') or {}).get('v')
+        rec['State'] = 'stale' if rec['AgeHours'] > WAQI_STALE_HOURS else 'live'
+        out.append(rec)
+    return out
+
+
+def _fmt_age(hours):
+    if hours is None:
+        return ""
+    if hours < 1:
+        return f"{max(int(hours * 60), 0)} min ago"
+    if hours < 48:
+        return f"{int(hours)} h ago"
+    return f"{int(hours // 24)} days ago"
+
+
+def render_caaqm_aqi_panel(points):
+    """Card per CAAQM station with the latest aqicn.org reading."""
+    from html import escape
+    hc1, hc2 = st.columns([5, 1])
+    hc1.markdown("##### 🌫️ Live AQI at CAAQM Stations")
+    if hc2.button("🔄 Refresh AQI", key="caaqm_aqi_refresh", use_container_width=True):
+        fetch_waqi_feed.clear()
+        st.rerun()
+
+    token = get_waqi_token()
+    if not token:
+        st.warning("⚠️ Live AQI is off: no WAQI token found. Add `WAQI_TOKEN = \"...\"` to the app's "
+                   "Secrets (Streamlit Cloud → Manage app → Settings → Secrets) or to "
+                   "`.streamlit/secrets.toml` locally.")
+        return {}
+
+    with st.spinner("Fetching live AQI from aqicn.org..."):
+        recs = load_caaqm_aqi(points, token)
+
+    cards = []
+    for r in recs:
+        name = escape(r['Station'])
+        link = (f'<a href="{escape(r["Link"])}" target="_blank" style="color:inherit;opacity:.8">'
+                f'aqicn.org ↗</a>') if r['Link'] else ""
+        when = (f"{r['Updated'].strftime('%d %b, %H:%M')} ({_fmt_age(r['AgeHours'])})"
+                if r['Updated'] is not None else "no timestamp")
+        if r['State'] in ('live', 'stale'):
+            pm = " · ".join(x for x in [
+                f"PM2.5 {r['PM25']:g}" if isinstance(r['PM25'], (int, float)) else "",
+                f"PM10 {r['PM10']:g}" if isinstance(r['PM10'], (int, float)) else ""] if x)
+            body = (f'<div style="font-size:34px;font-weight:700;line-height:1.1">{r["AQI"]}</div>'
+                    f'<div style="font-weight:600">{escape(r["Band"])}</div>'
+                    f'<div style="font-size:12.5px;margin-top:4px">'
+                    f'{("Main pollutant: " + escape(r["Dominant"])) if r["Dominant"] else ""}'
+                    f'{("<br>" + pm + " (sub-index)") if pm else ""}</div>')
+            stale = ('<div style="font-size:12px;font-weight:600;margin-top:4px">⚠️ Reading is old</div>'
+                     if r['State'] == 'stale' else "")
+        elif r['State'] == 'offline':
+            body = ('<div style="font-size:22px;font-weight:700;line-height:1.3">Offline</div>'
+                    '<div style="font-size:12.5px">No current reading on aqicn.org</div>')
+            stale = ""
+        else:
+            body = ('<div style="font-size:22px;font-weight:700;line-height:1.3">Unavailable</div>'
+                    '<div style="font-size:12.5px">Could not fetch a reading</div>')
+            stale = ""
+        cards.append(
+            f'<div style="background:{r["Bg"]};color:{r["Fg"]};border-radius:8px;padding:12px 14px;'
+            f'min-height:170px;border:1px solid rgba(0,0,0,.12)">'
+            f'<div style="font-size:13px;font-weight:600;margin-bottom:6px">{name}</div>{body}{stale}'
+            f'<div style="font-size:11.5px;margin-top:6px;opacity:.85">{escape(when)} · {link}</div></div>')
+
+    for i in range(0, len(cards), 3):
+        cols = st.columns(3)
+        for col, card in zip(cols, cards[i:i + 3]):
+            col.markdown(card, unsafe_allow_html=True)
+        st.markdown("<div style='height:8px'></div>", unsafe_allow_html=True)
+
+    st.caption("AQI on the **US EPA scale** as published by aqicn.org (underlying data: CPCB). "
+               "It reads higher than CPCB's National AQI for the same air, so don't compare it "
+               "with CPCB/SAMEER bulletins. PM values are US-scale sub-indices, not µg/m³. "
+               f"Cached for {WAQI_CACHE_SECONDS // 60} minutes.")
+    for r in recs:
+        for note in r['Notes']:
+            st.warning(f"⚠️ {r['Station']}: {note}")
+        if r['State'] == 'offline' and r['Updated'] is not None:
+            st.warning(f"⚠️ {r['Station']}: aqicn.org has no current reading - last reported "
+                       f"{r['Updated'].strftime('%d %b %Y, %H:%M')}.")
+    return {r['Station']: r for r in recs}
 
 
 def tag_caaqm_tickets(df, points, radius_km=CAAQM_RADIUS_KM):
@@ -835,7 +1064,8 @@ CAAQM_STATUS_COLOURS = {
 }
 
 
-def build_caaqm_map_html(tickets, points, selected_station="All Stations", radius_km=CAAQM_RADIUS_KM):
+def build_caaqm_map_html(tickets, points, selected_station="All Stations", radius_km=CAAQM_RADIUS_KM,
+                         aqi_by_station=None):
     """OpenStreetMap (folium) map: station markers + radius circles, tickets as dots coloured
     by status, one toggleable layer per status. Returns standalone HTML."""
     import folium
@@ -849,7 +1079,13 @@ def build_caaqm_map_html(tickets, points, selected_station="All Stations", radiu
     for p in show_pts.itertuples():
         folium.Circle([p.Lat, p.Lon], radius=radius_km * 1000, color="#1F4E79", weight=2,
                       fill=True, fill_opacity=0.05, tooltip=f"{p.Station} ({radius_km:g} km)").add_to(fmap)
-        folium.Marker([p.Lat, p.Lon], tooltip=escape(p.Station),
+        tip = escape(p.Station)
+        rec = (aqi_by_station or {}).get(p.Station)
+        if rec and rec.get('AQI') is not None:
+            tip += f" - AQI {rec['AQI']} ({escape(rec['Band'])}, US scale)"
+        elif rec and rec.get('State') == 'offline':
+            tip += " - AQI offline"
+        folium.Marker([p.Lat, p.Lon], tooltip=tip,
                       icon=folium.Icon(color="darkblue", icon="cloud")).add_to(fmap)
 
     lat = pd.to_numeric(tickets[COL_LAT], errors='coerce')
@@ -2424,6 +2660,10 @@ def main():
                     missing = [c for c in (COL_LAT, COL_LON) if c not in df_processed.columns]
                     if pts_msg:
                         st.warning(f"⚠️ {pts_msg}")
+                    aqi_by_station = {}
+                    if not points.empty:
+                        aqi_by_station = render_caaqm_aqi_panel(points)
+                        st.markdown("---")
                     if missing:
                         st.error(f"❌ This view needs the column(s) {', '.join(missing)} in the uploaded data "
                                  f"(ticket latitude / longitude).")
@@ -2511,7 +2751,8 @@ def main():
                                     ["🗺️ Map", "By Subcategory", "By Zone", "By Ward", "Ticket List"])
                                 with tab_map:
                                     try:
-                                        map_html = build_caaqm_map_html(st_df, points, sel_station)
+                                        map_html = build_caaqm_map_html(st_df, points, sel_station,
+                                                                        aqi_by_station=aqi_by_station)
                                         components.html(map_html, height=620)
                                         st.caption("🔴 Open · 🟠 Submit for Approval · 🟢 Resolved / Closed. "
                                                    "Click a dot for ticket details; use the layer box (top right) "
