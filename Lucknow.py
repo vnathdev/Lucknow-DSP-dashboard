@@ -2726,13 +2726,22 @@ def main():
                             # --- 2. Drill-down per station ---
                             st.markdown("<br>", unsafe_allow_html=True)
                             st.markdown("##### 📋 Station Drill-Down")
-                            dc1, dc2, dc3 = st.columns([2, 1, 2])
+                            dc1, dc2, dc3, dc4 = st.columns([2, 1.3, 1.7, 2])
                             with dc1:
                                 sel_station = st.selectbox("Select CAAQM Station",
                                                            ["All Stations"] + points['Station'].tolist(), key="caaqm_station")
                             with dc2:
                                 sel_cat = st.selectbox("Main Category", ["All"] + main_categories, key="caaqm_cat")
                             with dc3:
+                                # Only subcategories that occur for the chosen station + category
+                                sub_src = in_df if sel_station == "All Stations" else in_df[in_df['CAAQM_Station'] == sel_station]
+                                if sel_cat != "All":
+                                    sub_src = sub_src[sub_src['MainCategory'] == sel_cat]
+                                sub_opts = ["All"] + sorted(sub_src['Subcategory_Clean'].dropna().unique().tolist())
+                                if st.session_state.get("caaqm_subcat") not in sub_opts:
+                                    st.session_state["caaqm_subcat"] = "All"   # previous pick no longer applies
+                                sel_subcat = st.selectbox("Subcategory", sub_opts, key="caaqm_subcat")
+                            with dc4:
                                 sel_status = st.multiselect("Status", STATUS_COLUMNS, default=STATUS_COLUMNS,
                                                             key="caaqm_status",
                                                             help="Leave all selected to see every ticket.")
@@ -2743,6 +2752,8 @@ def main():
                                 st_df = st_df[~st_df.index.duplicated()]
                             if sel_cat != "All":
                                 st_df = st_df[st_df['MainCategory'] == sel_cat]
+                            if sel_subcat != "All":
+                                st_df = st_df[st_df['Subcategory_Clean'] == sel_subcat]
                             st_df = st_df[st_df['StatusBucket'].isin(sel_status)]
 
                             if not sel_status:
