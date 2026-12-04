@@ -977,30 +977,33 @@ def render_caaqm_aqi_panel(points):
                 f'aqicn.org ↗</a>') if r['Link'] else ""
         when = (f"{r['Updated'].strftime('%d %b, %H:%M')} ({_fmt_age(r['AgeHours'])})"
                 if r['Updated'] is not None else "no timestamp")
+        one_line = "white-space:nowrap;overflow:hidden;text-overflow:ellipsis"
         if r['State'] in ('live', 'stale'):
-            pm = " · ".join(x for x in [
+            stale = ('<span style="font-size:12px;font-weight:600;margin-left:10px">⚠️ Reading is old</span>'
+                     if r['State'] == 'stale' else "")
+            headline = f'<span style="font-size:34px;font-weight:700">{r["AQI"]}</span>{stale}'
+            band = escape(r["Band"])
+            detail = " | ".join(x for x in [
+                f"Main pollutant: {escape(r['Dominant'])}" if r['Dominant'] else "",
                 f"PM2.5 {r['PM25']:g}" if isinstance(r['PM25'], (int, float)) else "",
                 f"PM10 {r['PM10']:g}" if isinstance(r['PM10'], (int, float)) else ""] if x)
-            body = (f'<div style="font-size:34px;font-weight:700;line-height:1.1">{r["AQI"]}</div>'
-                    f'<div style="font-weight:600">{escape(r["Band"])}</div>'
-                    f'<div style="font-size:12.5px;margin-top:4px">'
-                    f'{("Main pollutant: " + escape(r["Dominant"])) if r["Dominant"] else ""}'
-                    f'{("<br>" + pm + " (sub-index)") if pm else ""}</div>')
-            stale = ('<div style="font-size:12px;font-weight:600;margin-top:4px">⚠️ Reading is old</div>'
-                     if r['State'] == 'stale' else "")
         elif r['State'] == 'offline':
-            body = ('<div style="font-size:22px;font-weight:700;line-height:1.3">Offline</div>'
-                    '<div style="font-size:12.5px">No current reading on aqicn.org</div>')
-            stale = ""
+            headline = '<span style="font-size:26px;font-weight:700">Offline</span>'
+            band, detail = "No current reading on aqicn.org", ""
         else:
-            body = ('<div style="font-size:22px;font-weight:700;line-height:1.3">Unavailable</div>'
-                    '<div style="font-size:12.5px">Could not fetch a reading</div>')
-            stale = ""
+            headline = '<span style="font-size:26px;font-weight:700">Unavailable</span>'
+            band, detail = "Could not fetch a reading", ""
+        # Fixed height + fixed-height rows so every card is the same size whatever its state
         cards.append(
             f'<div style="background:{r["Bg"]};color:{r["Fg"]};border-radius:8px;padding:12px 14px;'
-            f'min-height:170px;border:1px solid rgba(0,0,0,.12)">'
-            f'<div style="font-size:13px;font-weight:600;margin-bottom:6px">{name}</div>{body}{stale}'
-            f'<div style="font-size:11.5px;margin-top:6px;opacity:.85">{escape(when)} · {link}</div></div>')
+            f'height:168px;box-sizing:border-box;display:flex;flex-direction:column;'
+            f'border:1px solid rgba(0,0,0,.12)">'
+            f'<div style="font-size:13px;font-weight:600;line-height:17px;height:34px;overflow:hidden">{name}</div>'
+            f'<div style="height:42px;display:flex;align-items:center;{one_line}">{headline}</div>'
+            f'<div style="font-weight:600;height:20px;{one_line}">{band}</div>'
+            f'<div style="font-size:12.5px;height:19px;{one_line}">{detail}</div>'
+            f'<div style="font-size:11.5px;margin-top:auto;opacity:.85;{one_line}">{escape(when)} · {link}</div>'
+            f'</div>')
 
     for i in range(0, len(cards), 3):
         cols = st.columns(3)
