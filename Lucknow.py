@@ -37,7 +37,7 @@ QC_SHEET_URL = (
 )
 # CAAQM stations: name (header 'CAAQM'), 'Lat', 'Long' - found by header, not position.
 CAAQM_POINTS_URL = "https://docs.google.com/spreadsheets/d/1R7NnhOQNibQtAI6OnUjvg8BtZ-SZGRKcIHi0f_qRM68/export?format=csv&gid=1921137784"
-CAAQM_RADIUS_KM = 3.0
+CAAQM_RADIUS_KM = 2.0
 
 # --- Status Buckets for Lucknow ---
 STATUS_COLUMNS = ["Open", "Submit for Approval", "Resolved", "Closed / Complied"]
