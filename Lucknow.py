@@ -1153,7 +1153,8 @@ def render_station_map_png(lat, lon, radius_km, ticket_pts):
     ring = _circle_ring(lat, lon, radius_km)
     try:
         from staticmap import StaticMap, Line, CircleMarker
-        smap = StaticMap(760, 640, padding_x=12, padding_y=12, url_template=OSM_TILE_URL,
+        # 600x560 keeps zoom 14 with the whole 2 km circle (~500 px across) and a small margin
+        smap = StaticMap(600, 560, padding_x=12, padding_y=12, url_template=OSM_TILE_URL,
                          headers=OSM_TILE_HEADERS, tile_request_timeout=15)
         # Circle as a line, not a filled polygon: staticmap paints polygon fills over markers
         smap.add_line(Line(ring, "#1F4E79", 4))
@@ -1172,7 +1173,7 @@ def render_station_map_png(lat, lon, radius_km, ticket_pts):
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    fig, ax = plt.subplots(figsize=(6.3, 5.3), dpi=150)
+    fig, ax = plt.subplots(figsize=(5.4, 5.0), dpi=150)
     rx, ry = zip(*ring)
     ax.plot(rx, ry, color="#1F4E79", lw=2)
     for status in order:
@@ -1360,7 +1361,7 @@ def build_caaqm_pdf(in_df, points, period_label, overlap_mode, no_coords, unique
 
         png, street = maps[station]
         story.append(KeepTogether([
-            sized_image(png, 150 * mm, 118 * mm),
+            sized_image(png, 84 * mm, 71 * mm),
             Paragraph(f"<font color='#1F4E79'>●</font> CAAQM station &nbsp; {legend}<br/>"
                       f"Circle: {radius_km:g} km radius. "
                       + ("Map data © OpenStreetMap contributors." if street else
