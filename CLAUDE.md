@@ -15,8 +15,8 @@ pip install -r requirements.txt
 streamlit run Lucknow.py
 ```
 
-`requirements.txt` must include **`reportlab`** and **`matplotlib`** — both are
-used only inside the PDF builders, so a missing one fails at download time, not
+`requirements.txt` must include **`reportlab`**, **`matplotlib`** and **`staticmap`** — all
+are used only inside the PDF builders, so a missing one fails at download time, not
 at import.
 
 ## Data sources
@@ -109,7 +109,7 @@ Status semantics: `RESOLVED_STATUSES = ["Resolved", "Closed / Complied"]` define
 "closed" everywhere. `Submit for Approval` is **pending**, reported as its own
 column but still counted inside Pending (Pending = Raised − Closed).
 
-## The three PDF builders
+## The four PDF builders
 
 All use reportlab platypus; charts are matplotlib PNGs (not Altair exports —
 avoids needing a browser renderer on Streamlit Cloud).
@@ -119,10 +119,22 @@ avoids needing a browser renderer on Streamlit Cloud).
 | `build_summary_pdf` | Summary Report | Category table + per-category zone tables |
 | `build_detailed_pdf` | Summary Report | Raised/closed share donuts, the summary tables, resolved QC split by category |
 | `build_qc_pdf` | Quality Check Status | Completion status, four distribution donuts, category breakdowns |
+| `build_caaqm_pdf` | CAAQM Focus Survey | Overall + station-wise + zone-wise status, then per station a street map and zone-by-zone subcategory tables (no AQI) |
+
+The Focus Survey PDF follows the view's date range and overlap toggle but not the
+drill-down filters. It's built only on **Prepare** (it downloads map tiles) and
+held in `st.session_state["caaqm_pdf"]` against a filter signature; changing a
+filter hides the stale download. Maps come from `render_station_map_png()`:
+OSM tiles via **`staticmap`** (cached 1 h per station + ticket set, 3 stations in
+parallel), falling back to a plain matplotlib plot that the caption labels if the
+tiles can't be fetched. Draw the circle as a `Line`, not a filled `Polygon`:
+staticmap paints polygon fills over the markers and hides them. First build takes
+about 20–30 s; a cached rebuild takes about 6 s.
 
 Shared helpers: `_qc_chart_png(kind, data, title)` renders `'donut'` or `'bar'`
 (bars are always % of category, y-axis fixed 0–100); `_add_total_row`;
-`_correct_status_col`; `_short_term_slice`.
+`_correct_status_col`; `_short_term_slice`; `_status_summary(frame, group_col, label)`
+(Raised/Closed/SFA/Pending/% Closure, also used by `build_summary_tables`).
 
 ### Layout rules learned the hard way
 
@@ -131,7 +143,10 @@ Shared helpers: `_qc_chart_png(kind, data, title)` renders `'donut'` or `'bar'`
   that reads natural dimensions and scales to fit. Use it.
 - **`KeepTogether` over-reserves height.** Wrapping a whole chart+table block
   pushes the next block onto its own page even when it fits. Current pattern:
-  keep label+chart together, keep the table together, as two units.
+  keep label+chart together, keep the table together, as two units. For tables
+  that can be long (Focus Survey zone tables), don't keep them together at all:
+  put `CondPageBreak(42*mm)` before the heading and let the table split, with
+  its header row repeated.
 - QC bar charts cap at `151mm × 64mm`; a `CondPageBreak(125*mm)` precedes the QC
   section so its heading is never stranded at a page foot.
 - Header cells are wrapped in `Paragraph` so long labels break onto two lines

@@ -39,6 +39,10 @@ CAAQM_POINTS_URL = "https://docs.google.com/spreadsheets/d/1R7NnhOQNibQtAI6OnUjv
 CAAQM_RADIUS_KM = 2.0
 # Live AQI per station comes from the aqicn.org (WAQI) API. Token: Streamlit secret WAQI_TOKEN.
 # Each station's aqicn page link sits in the CAAQM tab (column found by content: 'aqicn.org').
+# Street-map tiles for the Focus Survey PDF (OSM tile policy: identify the app, keep volume low -
+# maps are cached per station + ticket set so a repeat download fetches nothing).
+OSM_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+OSM_TILE_HEADERS = {"User-Agent": "DSP-Dashboard-PDF/1.0 (python-staticmap)"}
 WAQI_API_BASE = "https://api.waqi.info/feed/"
 WAQI_CACHE_SECONDS = 900
 WAQI_STALE_HOURS = 3        # older than this: shown with a warning
@@ -166,6 +170,23 @@ def _format_report_date(d):
     return f"{d.day} {abbr} {d.year}"
 
 
+def _status_summary(frame, group_col, label):
+    """Raised / Closed / Submit for Approval / Pending / % Closure per group_col value.
+    'Closed' = StatusBucket in RESOLVED_STATUSES; Pending = Raised - Closed (includes SFA)."""
+    data = frame.assign(_IsClosed=frame['StatusBucket'].isin(RESOLVED_STATUSES),
+                        _IsSFA=frame['StatusBucket'] == 'Submit for Approval')
+    grouped = data.groupby(group_col).agg(
+        Raised=('_IsClosed', 'size'),
+        Closed=('_IsClosed', 'sum'),
+        SFA=('_IsSFA', 'sum')
+    ).reset_index()
+    grouped = grouped.rename(columns={'SFA': 'Submit for Approval'})
+    grouped['Pending'] = grouped['Raised'] - grouped['Closed']
+    grouped['% Closure'] = (grouped['Closed'] / grouped['Raised'] * 100).where(grouped['Raised'] > 0, 0).round(2)
+    grouped = grouped.rename(columns={group_col: label})
+    return grouped[[label, 'Raised', 'Closed', 'Submit for Approval', 'Pending', '% Closure']]
+
+
 def build_summary_tables(df, as_of_date=None):
     """Returns (category_table, {category: zone_table}) in the printed report's shape.
 
@@ -175,22 +196,9 @@ def build_summary_tables(df, as_of_date=None):
     if as_of_date is not None:
         data = data[data[COL_CREATED].dt.date <= as_of_date]
 
-    data['_IsClosed'] = data['StatusBucket'].isin(RESOLVED_STATUSES)
-    data['_IsSFA'] = data['StatusBucket'] == 'Submit for Approval'
-
-    def summarise(frame, group_col, label):
-        grouped = frame.groupby(group_col).agg(
-            Raised=('_IsClosed', 'size'),
-            Closed=('_IsClosed', 'sum'),
-            SFA=('_IsSFA', 'sum')
-        ).reset_index()
-        grouped = grouped.rename(columns={'SFA': 'Submit for Approval'})
-        # Pending still means everything not closed; 'Submit for Approval' is the
-        # subset of that pending pile which is awaiting sign-off.
-        grouped['Pending'] = grouped['Raised'] - grouped['Closed']
-        grouped['% Closure'] = (grouped['Closed'] / grouped['Raised'] * 100).where(grouped['Raised'] > 0, 0).round(2)
-        grouped = grouped.rename(columns={group_col: label})
-        return grouped[[label, 'Raised', 'Closed', 'Submit for Approval', 'Pending', '% Closure']]
+    # Pending still means everything not closed; 'Submit for Approval' is the
+    # subset of that pending pile which is awaiting sign-off.
+    summarise = _status_summary
 
     cat_table = summarise(data, 'MainCategory', 'Category')
     cat_table = cat_table.sort_values('Raised', ascending=False).reset_index(drop=True)
@@ -1124,6 +1132,273 @@ def build_caaqm_map_html(tickets, points, selected_station="All Stations", radiu
         layer.add_to(fmap)
     folium.LayerControl(collapsed=False).add_to(fmap)
     return fmap.get_root().render()
+
+
+def _circle_ring(lat, lon, radius_km, steps=96):
+    """(lon, lat) points approximating a circle of radius_km around a point."""
+    dlat = radius_km / 110.574
+    dlon = radius_km / (111.320 * np.cos(np.radians(lat)))
+    t = np.linspace(0, 2 * np.pi, steps + 1)
+    return list(zip(lon + dlon * np.cos(t), lat + dlat * np.sin(t)))
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def render_station_map_png(lat, lon, radius_km, ticket_pts):
+    """Static map of one CAAQM circle with tickets as status-coloured dots.
+    ticket_pts: tuple of (lat, lon, status). Returns (png_bytes, used_street_map).
+    Street map (OSM tiles via staticmap) when reachable, else a plain matplotlib plot."""
+    # Draw resolved first so open tickets sit on top
+    order = {s: i for i, s in enumerate(["Closed / Complied", "Resolved", "Submit for Approval", "Open"])}
+    pts = sorted(ticket_pts, key=lambda p: order.get(p[2], -1))
+    ring = _circle_ring(lat, lon, radius_km)
+    try:
+        from staticmap import StaticMap, Line, CircleMarker
+        smap = StaticMap(760, 640, padding_x=12, padding_y=12, url_template=OSM_TILE_URL,
+                         headers=OSM_TILE_HEADERS, tile_request_timeout=15)
+        # Circle as a line, not a filled polygon: staticmap paints polygon fills over markers
+        smap.add_line(Line(ring, "#1F4E79", 4))
+        for plat, plon, status in pts:
+            smap.add_marker(CircleMarker((plon, plat), "#FFFFFF", 11))
+            smap.add_marker(CircleMarker((plon, plat), CAAQM_STATUS_COLOURS.get(status, "#555555"), 8))
+        smap.add_marker(CircleMarker((lon, lat), "#FFFFFF", 22))
+        smap.add_marker(CircleMarker((lon, lat), "#1F4E79", 16))
+        img = smap.render()
+        out = io.BytesIO()
+        img.save(out, format="PNG")
+        return out.getvalue(), True
+    except Exception:
+        pass
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=(6.3, 5.3), dpi=150)
+    rx, ry = zip(*ring)
+    ax.plot(rx, ry, color="#1F4E79", lw=2)
+    for status in order:
+        sel = [p for p in pts if p[2] == status]
+        if sel:
+            ax.scatter([p[1] for p in sel], [p[0] for p in sel], s=18,
+                       color=CAAQM_STATUS_COLOURS.get(status, "#555555"), edgecolors="white", linewidths=0.6)
+    ax.scatter([lon], [lat], s=120, color="#1F4E79", edgecolors="white", linewidths=1.5, zorder=5)
+    ax.set_aspect(1 / np.cos(np.radians(lat)))
+    ax.grid(True, color="#DDDDDD", lw=0.5)
+    ax.tick_params(labelsize=7)
+    fig.tight_layout()
+    out = io.BytesIO()
+    fig.savefig(out, format="png")
+    plt.close(fig)
+    return out.getvalue(), False
+
+
+def build_caaqm_pdf(in_df, points, period_label, overlap_mode, no_coords, unique_tickets,
+                    radius_km=CAAQM_RADIUS_KM, city_name="Lucknow Nagar Nigam", report_date=None):
+    """CAAQM Focus Survey report: overall status, then per station a map and
+    zone-by-zone subcategory status tables. in_df is the tagged ticket-station table
+    as shown on screen (nearest-only or every-station)."""
+    from concurrent.futures import ThreadPoolExecutor
+    from html import escape
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle,
+                                    Image, KeepTogether, PageBreak, CondPageBreak)
+    from reportlab.lib.utils import ImageReader
+
+    report_date = report_date or datetime.now().date()
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer, pagesize=A4,
+        leftMargin=16 * mm, rightMargin=16 * mm, topMargin=15 * mm, bottomMargin=16 * mm,
+        title=f"{city_name} CAAQM Focus Survey Report"
+    )
+    styles = getSampleStyleSheet()
+    h_city = ParagraphStyle('City', parent=styles['Title'], fontSize=18, spaceAfter=2)
+    h_sub = ParagraphStyle('Sub', parent=styles['Title'], fontSize=13, spaceAfter=2)
+    h_date = ParagraphStyle('DateLine', parent=styles['Normal'], fontSize=10, alignment=1, spaceAfter=4)
+    h_note = ParagraphStyle('NoteLine', parent=styles['Normal'], fontSize=8.5, alignment=1,
+                            spaceAfter=8, textColor=colors.HexColor('#555555'), leading=11)
+    h_sec = ParagraphStyle('Sec', parent=styles['Heading2'], fontSize=12, spaceBefore=8, spaceAfter=5)
+    h_station = ParagraphStyle('Station', parent=styles['Heading1'], fontSize=15, spaceAfter=3,
+                               textColor=colors.HexColor('#1F4E79'))
+    h_zone = ParagraphStyle('Zone', parent=styles['Heading3'], fontSize=10.5, spaceBefore=8, spaceAfter=3)
+    h_line = ParagraphStyle('Line', parent=styles['Normal'], fontSize=9.5, spaceAfter=6, leading=13)
+    h_cap = ParagraphStyle('Cap', parent=styles['Normal'], fontSize=8, alignment=1, spaceBefore=3,
+                           spaceAfter=6, textColor=colors.HexColor('#444444'))
+    h_cell = ParagraphStyle('HCell', parent=styles['Normal'], fontName='Helvetica-Bold',
+                            fontSize=8.5, leading=10, alignment=1, textColor=colors.white)
+    b_cell = ParagraphStyle('BCell', parent=styles['Normal'], fontSize=8.5, leading=10)
+    b_cell_bold = ParagraphStyle('BCellB', parent=b_cell, fontName='Helvetica-Bold')
+
+    def sized_image(png, max_w, max_h):
+        buf = io.BytesIO(png)
+        iw, ih = ImageReader(buf).getSize()
+        scale = min(max_w / iw, max_h / ih)
+        buf.seek(0)
+        img = Image(buf, width=iw * scale, height=ih * scale)
+        img.hAlign = 'CENTER'
+        return img
+
+    def status_table(df_table, first_header, extra_avg=None):
+        """df_table: _status_summary output with a total row last. extra_avg: list of
+        avg-closure strings (same length as rows) to add as a final column."""
+        headers = [first_header, 'Raised', 'Closed', 'Submit for Approval', 'Pending', '% Closure']
+        if extra_avg is not None:
+            headers.append('Avg closure (days)')
+        rows = [[Paragraph(h, h_cell) for h in headers]]
+        last = len(df_table) - 1
+        for i, (_, r) in enumerate(df_table.iterrows()):
+            row = [Paragraph(escape(str(r.iloc[0])), b_cell_bold if i == last else b_cell),
+                   f"{int(r['Raised']):,}", f"{int(r['Closed']):,}",
+                   f"{int(r['Submit for Approval']):,}", f"{int(r['Pending']):,}",
+                   f"{r['% Closure']:.1f}%"]
+            if extra_avg is not None:
+                row.append(extra_avg[i])
+            rows.append(row)
+        n_val = len(headers) - 1
+        first_w = 178 - 19 * n_val
+        tbl = Table(rows, colWidths=[first_w * mm] + [19 * mm] * n_val, repeatRows=1, hAlign='LEFT')
+        tbl.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#1F4E79')),
+            ('FONTSIZE', (0, 0), (-1, -1), 8.5),
+            ('ALIGN', (1, 1), (-1, -1), 'CENTER'),
+            ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+            ('GRID', (0, 0), (-1, -1), 0.4, colors.HexColor('#9BA7B4')),
+            ('ROWBACKGROUNDS', (0, 1), (-1, -2), [colors.white, colors.HexColor('#F4F6F8')]),
+            ('FONTNAME', (0, -1), (-1, -1), 'Helvetica-Bold'),
+            ('BACKGROUND', (0, -1), (-1, -1), colors.HexColor('#DCE6F1')),
+            ('TOPPADDING', (0, 0), (-1, -1), 3),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+        ]))
+        return tbl
+
+    def avg_days(frame):
+        if 'ClosureTimeDays' not in frame.columns:
+            return "-"
+        v = frame['ClosureTimeDays'].mean()
+        return f"{round(float(v), 1)}" if pd.notna(v) else "-"
+
+    def totals_line(frame):
+        t = _add_total_row(_status_summary(frame.assign(_all='x'), '_all', 'x'), 'x').iloc[-1]
+        return (f"<b>Raised</b> {int(t['Raised']):,} &nbsp;·&nbsp; <b>Closed</b> {int(t['Closed']):,} "
+                f"&nbsp;·&nbsp; <b>Submit for Approval</b> {int(t['Submit for Approval']):,} "
+                f"&nbsp;·&nbsp; <b>Pending</b> {int(t['Pending']):,} "
+                f"&nbsp;·&nbsp; <b>% Closure</b> {t['% Closure']:.1f}%")
+
+    zone_col = COL_ZONE if COL_ZONE in in_df.columns else None
+    data = in_df.copy()
+    if zone_col:
+        data[zone_col] = data[zone_col].fillna("").astype(str).str.strip().replace({"": "Zone not given",
+                                                                                    "nan": "Zone not given"})
+    stations = points['Station'].tolist()
+
+    # --- Maps: fetch all stations in parallel (each is ~15 tiles; cached afterwards) ---
+    def map_for(station):
+        p = points[points['Station'] == station].iloc[0]
+        sub_df = data[data['CAAQM_Station'] == station]
+        tp = tuple(zip(pd.to_numeric(sub_df[COL_LAT], errors='coerce').round(6),
+                       pd.to_numeric(sub_df[COL_LON], errors='coerce').round(6),
+                       sub_df['StatusBucket'].astype(str)))
+        return render_station_map_png(float(p['Lat']), float(p['Lon']), float(radius_km), tp)
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        maps = dict(zip(stations, pool.map(map_for, stations)))
+
+    # --- Cover: overall status ---
+    overlap_note = ("Tickets inside two circles are counted once, at the nearest station."
+                    if overlap_mode != "Every station" else
+                    "Tickets inside two circles are counted under each station, so station rows "
+                    "can add up to more than the unique-ticket total.")
+    story = [
+        Paragraph(city_name, h_city),
+        Paragraph("CAAQM Focus Survey Report", h_sub),
+        Paragraph(f"Tickets raised {escape(period_label)} &nbsp;·&nbsp; Report date: "
+                  f"{_format_report_date(report_date)}", h_date),
+        Paragraph(f"Covers DSP tickets located within {radius_km:g} km of each CAAQM station. "
+                  f"{overlap_note}"
+                  + (f" {no_coords:,} ticket(s) in the period had no usable coordinates and are not included."
+                     if no_coords else ""), h_note),
+        Paragraph("Overall status", h_sec),
+    ]
+
+    uniq = data[~data.index.duplicated()]
+    story.append(Paragraph(totals_line(uniq) + f"<br/><b>Avg closure</b> {avg_days(uniq)} days"
+                           + (f" &nbsp;·&nbsp; <font color='#555555'>Unique tickets inside any circle: "
+                              f"{unique_tickets:,}</font>" if overlap_mode == "Every station" else ""),
+                           h_line))
+
+    st_tbl = _status_summary(data, 'CAAQM_Station', 'Station').set_index('Station').reindex(stations)
+    st_tbl = st_tbl.fillna(0).reset_index().rename(columns={'index': 'Station'})
+    st_tbl['% Closure'] = (st_tbl['Closed'] / st_tbl['Raised'] * 100).where(st_tbl['Raised'] > 0, 0)
+    st_tbl = _add_total_row(st_tbl, 'Station', 'All stations')
+    avgs = [avg_days(data[data['CAAQM_Station'] == s]) for s in stations] + [avg_days(data)]
+    story.append(Paragraph("Station-wise status", h_sec))
+    story.append(status_table(st_tbl, 'CAAQM Station', extra_avg=avgs))
+    if overlap_mode == "Every station" and data.index.duplicated().any():
+        story.append(Paragraph("The All stations row counts a ticket once per circle it falls in.", h_cap))
+
+    if zone_col:
+        story.append(Spacer(1, 6))
+        story.append(Paragraph("Zone-wise status (all stations)", h_sec))
+        zt = _status_summary(uniq, zone_col, 'Zone')
+        zt = zt.sort_values('Zone', key=lambda s: s.map(_natural_zone_key)).reset_index(drop=True)
+        story.append(status_table(_add_total_row(zt, 'Zone'), 'Zone'))
+
+    legend = " &nbsp; ".join(f"<font color='{c}'>●</font> {escape(s)}" for s, c in CAAQM_STATUS_COLOURS.items())
+
+    # --- One section per station ---
+    for n, station in enumerate(stations, 1):
+        sdf = data[data['CAAQM_Station'] == station]
+        story.append(PageBreak())
+        story.append(Paragraph(f"{n}. {escape(station)}", h_station))
+        if sdf.empty:
+            story.append(Paragraph(f"No tickets within {radius_km:g} km of this station in this period.", h_line))
+        else:
+            story.append(Paragraph(totals_line(sdf) + f" &nbsp;·&nbsp; <b>Avg closure</b> {avg_days(sdf)} days",
+                                   h_line))
+
+        png, street = maps[station]
+        story.append(KeepTogether([
+            sized_image(png, 150 * mm, 118 * mm),
+            Paragraph(f"<font color='#1F4E79'>●</font> CAAQM station &nbsp; {legend}<br/>"
+                      f"Circle: {radius_km:g} km radius. "
+                      + ("Map data © OpenStreetMap contributors." if street else
+                         "Street map unavailable when this report was generated - plain plot shown."),
+                      h_cap)]))
+
+        if sdf.empty:
+            continue
+        if not zone_col:
+            story.append(Paragraph("Zone column missing from the data - subcategory status for the whole station:",
+                                   h_line))
+            groups = [("All zones", sdf)]
+        else:
+            zones = sorted(sdf[zone_col].unique(), key=_natural_zone_key)
+            groups = [(z, sdf[sdf[zone_col] == z]) for z in zones]
+        for zone, zdf in groups:
+            tbl = _status_summary(zdf, 'Subcategory_Clean', 'Subcategory')
+            tbl = tbl.sort_values('Raised', ascending=False).reset_index(drop=True)
+            closed = int(zdf['StatusBucket'].isin(RESOLVED_STATUSES).sum())
+            heading = (f"{escape(str(zone))} &nbsp;<font size=9 color='#555555'>- {len(zdf):,} ticket(s), "
+                       f"{closed / len(zdf) * 100:.1f}% closed</font>")
+            # Start a zone only with room for its heading + a few rows; the table itself may
+            # split across pages (header row repeats). KeepTogether here left half-empty pages.
+            story.append(CondPageBreak(42 * mm))
+            story.append(Paragraph(heading, h_zone))
+            story.append(status_table(_add_total_row(tbl, 'Subcategory', f"{zone} total"), 'Subcategory'))
+
+    def footer(canvas, doc_):
+        canvas.saveState()
+        canvas.setFont('Helvetica', 7.5)
+        canvas.setFillColor(colors.HexColor('#777777'))
+        canvas.drawString(16 * mm, 9 * mm, f"{city_name} - CAAQM Focus Survey - {period_label}")
+        canvas.drawRightString(A4[0] - 16 * mm, 9 * mm, f"Page {doc_.page}")
+        canvas.restoreState()
+
+    doc.build(story, onFirstPage=footer, onLaterPages=footer)
+    buffer.seek(0)
+    return buffer.getvalue()
 
 
 @st.cache_data(ttl=600)
@@ -2731,6 +3006,39 @@ def main():
                             display_with_fixed_footer(station_tbl)
                             if caaqm_overlap == "Every station" and overlap_n:
                                 st.caption("Total row counts a ticket once per circle it falls in.")
+
+                            # --- PDF report (built on request: it downloads map tiles) ---
+                            if isinstance(caaqm_dates, (list, tuple)) and len(caaqm_dates) == 2:
+                                period_label = (f"{_format_report_date(caaqm_dates[0])} to "
+                                                f"{_format_report_date(caaqm_dates[1])}")
+                            else:
+                                period_label = "(all dates)"
+                            pdf_sig = (period_label, caaqm_overlap, len(in_df),
+                                       int(pd.util.hash_pandas_object(
+                                           in_df[['CAAQM_Station', 'StatusBucket']], index=True).sum()))
+                            pc1, pc2, _ = st.columns([1.3, 1.3, 2])
+                            if pc1.button("📄 Prepare Focus Survey PDF", key="caaqm_pdf_build",
+                                          help="Overall status, then each station's map and zone-wise "
+                                               "subcategory tables. Follows the date range and overlap "
+                                               "setting above."):
+                                try:
+                                    with st.spinner("Building report and drawing station maps..."):
+                                        st.session_state["caaqm_pdf"] = (pdf_sig, build_caaqm_pdf(
+                                            in_df, points, period_label, caaqm_overlap, no_coords,
+                                            int(pairs.index.nunique())))
+                                except ImportError as imp_err:
+                                    st.error(f"❌ The PDF needs a package that isn't installed ({imp_err}). "
+                                             f"Check requirements.txt has reportlab, matplotlib and staticmap.")
+                                except Exception as pdf_err:
+                                    st.error(f"❌ Could not build the Focus Survey PDF: {pdf_err}")
+                            saved_pdf = st.session_state.get("caaqm_pdf")
+                            if saved_pdf and saved_pdf[0] == pdf_sig:
+                                pc2.download_button(
+                                    "⬇️ Download Focus Survey PDF", data=saved_pdf[1],
+                                    file_name=f"Lucknow_CAAQM_Focus_Survey_{datetime.now():%Y%m%d}.pdf",
+                                    mime="application/pdf", type="primary", key="caaqm_pdf_dl")
+                            elif saved_pdf:
+                                pc2.caption("Filters changed - prepare the PDF again.")
 
                             # --- 2. Drill-down per station ---
                             st.markdown("<br>", unsafe_allow_html=True)
