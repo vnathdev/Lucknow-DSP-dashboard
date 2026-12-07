@@ -1369,6 +1369,16 @@ def build_caaqm_pdf(in_df, points, period_label, overlap_mode, no_coords, unique
 
         if sdf.empty:
             continue
+
+        # Category-wise status for the station, ahead of the zone breakdown
+        cat_tbl = _status_summary(sdf, 'MainCategory', 'Category')
+        cat_tbl = cat_tbl.sort_values('Raised', ascending=False).reset_index(drop=True)
+        story.append(CondPageBreak(45 * mm))
+        story.append(Paragraph("Category-wise status", h_sec))
+        story.append(status_table(_add_total_row(cat_tbl, 'Category', 'Station total'), 'Category'))
+        story.append(CondPageBreak(60 * mm))
+        story.append(Paragraph("Zone-wise status by subcategory", h_sec))
+
         if not zone_col:
             story.append(Paragraph("Zone column missing from the data - subcategory status for the whole station:",
                                    h_line))

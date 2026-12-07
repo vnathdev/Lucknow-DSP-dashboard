@@ -119,7 +119,7 @@ avoids needing a browser renderer on Streamlit Cloud).
 | `build_summary_pdf` | Summary Report | Category table + per-category zone tables |
 | `build_detailed_pdf` | Summary Report | Raised/closed share donuts, the summary tables, resolved QC split by category |
 | `build_qc_pdf` | Quality Check Status | Completion status, four distribution donuts, category breakdowns |
-| `build_caaqm_pdf` | CAAQM Focus Survey | Overall + station-wise + zone-wise status, then per station a street map and zone-by-zone subcategory tables (no AQI) |
+| `build_caaqm_pdf` | CAAQM Focus Survey | Overall + station-wise + zone-wise status, then per station a street map, a category-wise table and zone-by-zone subcategory tables (no AQI) |
 
 The Focus Survey PDF follows the view's date range and overlap toggle but not the
 drill-down filters. It's built only on **Prepare** (it downloads map tiles) and
