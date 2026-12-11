@@ -156,16 +156,46 @@ Shared helpers: `_qc_chart_png(kind, data, title)` renders `'donut'` or `'bar'`
 
 ## Quality Check view specifics
 
-- Column positions are fixed: 17/18 = Before image L1/L2 (Raised), 19/20 = After
-  image L1/L2 (Resolved), 21/22 = Reason L1/L2.
-- Resolved QC eligibility is driven by the **after-image** column (found by
-  header: "after" + image/photo/img/pic), counting rows whose cell holds an
-  `http` link. Pending for resolved is measured against that universe, not all
-  rows.
+- Quality and reason columns are found **by header** via `find_qc_columns()`
+  (before/after/reason + L1/L2): Before image L1/L2 = Raised, After image L1/L2 =
+  Resolved. They used to be fixed positions 17–22; the sheet lost a column and
+  every read was silently shifted one to the right (Dec 2026). Missing headers
+  produce an error naming them. `load_qc_resolved_split()` uses the same helper.
+- **Monthly Quality Check Trend** (between the category tables and the reasons):
+  filters Raised/Resolved, L1/L2, Category, Zone (zone column found by header
+  `zone`). Months are by creation date (Raised) or `Resolved At` (Resolved). It ignores the Year/Month filters
+  but follows "Show as".
+  A black **% Correct** line (Correct ÷ all checked that month) is layered over
+  the bars: shared 0–100 axis in % mode, its own right-hand axis in count mode.
+  The line carries an explicit `order` (month index): month labels sort
+  alphabetically otherwise. Not in the QC PDF.
+- The QC sheet has thousands of **padding rows** below the data (no issue number,
+  no date). `drop_empty_qc_rows()` removes them (keyed on the `Issue Number`
+  header) in both the view and `load_qc_resolved_split()`; counted as tickets
+  they inflated Raised pending by ~5,000 (Dec 2026).
+- **Pending QC is counted directly, never as universe − completed.** Raised
+  pending = blank before-image cell. Resolved pending = `Resolved At` filled
+  **and** blank after-image cell. Subtraction was wrong because tickets can
+  carry a result while outside the resolved set, and because `Not evaluated` is
+  neither completed nor pending. Whitespace-only QC cells count as blank.
+- Section labels show the real column letter (`_qc_lbl` / `_sheet_col_letter`),
+  derived from where the column was found: Q/R before L1/L2, S/T after L1/L2,
+  U/V reasons.
 - Filters sit on one row: display mode (% default), Year, Month (both "All" by
-  default), and **Resolved ticket status** — Closed (default) / Submit for
-  Approval / both. The last one exists because lumping the two together was wrong;
-  don't quietly restore the combined default.
+  default).
+- **Resolved = `Resolved At` (Col AQ) is filled**: not ticket status, not the
+  after-image link (Vishnu's call, Dec 2026). It's the basis the rest of the
+  dashboard uses for closed tickets, so totals match. Found by header via
+  `find_resolved_at_col()`; falls back to the after-image link with a warning.
+  Results come from S/T for those tickets (`Not evaluated` excluded); pending =
+  Resolved At filled and S/T blank. Applies to the donuts, category tables,
+  reasons, trend, QC PDF and `load_qc_resolved_split()`.
+  - The "Resolved ticket status" filter (Closed / SFA / both) was removed: the team
+    doesn't always update the status column. Don't reintroduce it.
+  - Period filters date **raised** tickets by `Created At` and **resolved** ones
+    by `Resolved At`, matching Monthly Trend Analysis.
+  - Sheet dates mix `30-10-2026 07:16` and `06-11-26 03:32`; parse with
+    `parse_sheet_dates()` (`format='mixed'`), or the 2-digit-year rows are lost.
 - Those filters apply to the category breakdowns and reasons, **not** to the four
   donuts or the completion counts above them. The PDF prints a note saying so.
 - Resolved tables carry a `Short-term (Sanitation + Malba)` row: pooled counts
@@ -184,8 +214,6 @@ Shared helpers: `_qc_chart_png(kind, data, title)` renders `'donut'` or `'bar'`
 
 ## Known rough edges
 
-- The Quality Check view's own section labels still read `L1 (Col T)` /
-  `L2 (Col U)`; the detailed report has dropped the column letters.
 - `load_qc_resolved_split()` re-reads and re-derives the QC sheet independently of
   the Quality Check view, so the two could drift if detection logic changes in
   one place only.

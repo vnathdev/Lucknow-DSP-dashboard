@@ -318,6 +318,97 @@ def _short_term_slice(pivot):
     return pivot.loc[idx] if idx else None
 
 
+QC_COLUMN_ROLES = {
+    'before_l1': "Quality of Before image (L1)",
+    'before_l2': "Quality of Before image (L2)",
+    'after_l1':  "Quality of After image (L1)",
+    'after_l2':  "Quality of After image (L2)",
+    'reason_l1': "Reason (L1)",
+    'reason_l2': "Reason (L2)",
+}
+
+
+def find_qc_columns(columns):
+    """Locate the QC sheet's quality and reason columns by header, not position.
+
+    Positions drifted once (a column was removed and every fixed index read the
+    neighbouring column), so match on words: before/after + L1/L2, reason + L1/L2.
+    Returns (found, missing): found maps role -> column name; missing lists the
+    expected headers of roles that could not be matched.
+    """
+    def has_level(h, lvl):
+        return re.search(rf'(^|[^a-z0-9]){lvl}([^a-z0-9]|$)', h) is not None
+
+    found = {}
+    for c in columns:
+        h = str(c).strip().lower()
+        for lvl in ('l1', 'l2'):
+            if not has_level(h, lvl):
+                continue
+            if 'reason' in h:
+                role = f'reason_{lvl}'
+            elif 'before' in h:
+                role = f'before_{lvl}'
+            elif 'after' in h:
+                role = f'after_{lvl}'
+            else:
+                continue
+            found.setdefault(role, c)
+    missing = [QC_COLUMN_ROLES[r] for r in QC_COLUMN_ROLES if r not in found]
+    return found, missing
+
+
+def drop_empty_qc_rows(qc):
+    """Drop QC-sheet rows that hold no ticket.
+
+    The sheet carries thousands of padding rows (no issue number, no date) below
+    the data; counted as tickets they inflate every 'Pending QC' figure. A row is
+    kept only if its issue-number column (header 'issue' + number/no/id) is
+    filled; with no such column, only fully blank rows are dropped.
+    Returns (frame, dropped_count).
+    """
+    id_col = None
+    for c in qc.columns:
+        h = str(c).strip().lower()
+        if 'issue' in h and re.search(r'number|\bno\b|\bid\b', h):
+            id_col = c
+            break
+    if id_col is not None:
+        keep = qc[id_col].astype(str).str.strip().str.lower().ne('') & qc[id_col].notna()
+    else:
+        keep = ~qc.isna().all(axis=1)
+    return qc[keep].reset_index(drop=True), int((~keep).sum())
+
+
+def _sheet_col_letter(idx):
+    """0 -> A, 25 -> Z, 26 -> AA (spreadsheet column letter)."""
+    letters = ''
+    idx += 1
+    while idx:
+        idx, rem = divmod(idx - 1, 26)
+        letters = chr(65 + rem) + letters
+    return letters
+
+
+def parse_sheet_dates(series):
+    """Day-first sheet dates in either '30-10-2026 07:16' or '06-11-26 03:32' form."""
+    return pd.to_datetime(series, dayfirst=True, errors='coerce', format='mixed')
+
+
+def find_resolved_at_col(columns):
+    """The QC sheet's 'Resolved At' column (header 'resolved' + at/date/on/time)."""
+    for c in columns:
+        h = str(c).strip().lower()
+        if 'resolved' in h and re.search(r'\bat\b|date|\bon\b|time', h):
+            return c
+    return None
+
+
+def _blank_cell(series):
+    """True where a cell is empty or whitespace only."""
+    return series.isna() | series.astype(str).str.strip().eq('')
+
+
 def _correct_status_col(columns):
     """Return the status column that means a good-quality check.
     Matched exactly so 'Incorrect' is never mistaken for 'Correct'."""
@@ -459,10 +550,10 @@ def build_qc_pdf(qc_scopes_data, report_date, city_name="Lucknow Nagar Nigam", p
         story.append(Paragraph(f"Period: {period_label}", h_period))
     if resolved_status_label:
         story.append(Paragraph(f"Resolved tickets counted: {resolved_status_label}", h_period))
-    if period_label or resolved_status_label:
+    if period_label:
         story.append(Paragraph(
-            "Category-wise figures reflect the filters above; "
-            "the completion status and distribution charts cover all months and statuses.", h_note))
+            "Category-wise figures reflect the period above; "
+            "the completion status and distribution charts cover all months.", h_note))
 
     # --- Completion summary across all four scopes ---
     story.append(Paragraph("Quality check completion status", h_sec))
@@ -553,18 +644,23 @@ def build_qc_pdf(qc_scopes_data, report_date, city_name="Lucknow Nagar Nigam", p
     return buffer.getvalue()
 
 @st.cache_data(ttl=600)
-def load_qc_resolved_split(cat_map, status_choice="Closed"):
+def load_qc_resolved_split(cat_map):
     """Resolved L1/L2 quality check counts, split by main category.
+
+    A ticket counts as resolved when its 'Resolved At' cell is filled (the same
+    basis the rest of the dashboard uses for closed tickets), and its result is read
+    from the after-image QC column. Ticket status is not used.
 
     Reads the QC sheet directly so the detailed report can include QC figures
     without the user visiting the Quality Check view first. Returns
-    {"Resolved L1 (Col T)": tidy_df, ...} with Category/Status/Count columns.
+    {"Resolved L1": tidy_df, ...} with Category/Status/Count columns.
     """
     qc_url = get_google_sheet_url(QC_SHEET_URL)
     if not qc_url or not cat_map:
         return {}
-    qc = pd.read_csv(qc_url)
-    if len(qc.columns) < 21:
+    qc, _ = drop_empty_qc_rows(pd.read_csv(qc_url))
+    qc_cols, _ = find_qc_columns(qc.columns)
+    if 'after_l1' not in qc_cols and 'after_l2' not in qc_cols:
         return {}
 
     # Subcategory column = the one whose values best match the mapping sheet
@@ -576,26 +672,17 @@ def load_qc_resolved_split(cat_map, status_choice="Closed"):
         return {}
     categories = qc.iloc[:, best_idx].astype(str).map(norm_key).map(cat_map).fillna("Others")
 
-    # Ticket status filter (Closed / Submit for Approval / both)
-    status_col = next((c for c in qc.columns if 'status' in str(c).strip().lower()), None)
-    if status_col is not None:
-        s = qc[status_col].astype(str).str.strip().str.lower()
-        closed = s.str.contains('closed') | s.str.contains('complied') | s.eq('resolved')
-        sfa = s.str.contains('submit') & s.str.contains('approval')
-        if status_choice == 'Closed':
-            status_mask = closed
-        elif status_choice == 'Submit for Approval':
-            status_mask = sfa
-        else:
-            status_mask = closed | sfa
-    else:
-        status_mask = pd.Series(True, index=qc.index)
+    resolved_col = find_resolved_at_col(qc.columns)
+    resolved = (~_blank_cell(qc[resolved_col]) if resolved_col is not None
+                else pd.Series(True, index=qc.index))
 
     out = {}
-    for label, col in [("Resolved L1", qc.columns[19]),
-                       ("Resolved L2", qc.columns[20])]:
+    for label, col in [("Resolved L1", qc_cols.get('after_l1')),
+                       ("Resolved L2", qc_cols.get('after_l2'))]:
+        if col is None:
+            continue
         evaluated = ~qc[col].astype(str).str.lower().str.contains('not evaluated', na=False)
-        keep = status_mask & evaluated & qc[col].notna()
+        keep = resolved & evaluated & ~_blank_cell(qc[col])
         if not keep.any():
             continue
         tidy = (pd.DataFrame({'Category': categories[keep], 'Status': qc.loc[keep, col]})
@@ -1580,78 +1667,115 @@ def main():
             st.warning("⚠️ Please paste a valid Quality Check Google Sheet URL into the `QC_SHEET_URL` variable at the top of the code.")
         else:
             try:
-                # Load the QC data
-                qc_df = pd.read_csv(qc_url)
-                
-                # Ensure the sheet has up to Column W (Index 22)
-                if len(qc_df.columns) >= 23:
-                    # Map columns directly by Excel index (A=0 ... R=17, S=18, T=19, U=20, V=21, W=22)
-                    r_l1_col = qc_df.columns[17]  # Column R
-                    r_l2_col = qc_df.columns[18]  # Column S
-                    res_l1_col = qc_df.columns[19] # Column T
-                    res_l2_col = qc_df.columns[20] # Column U
-                    res_l1_rsn = qc_df.columns[21] # Column V
-                    res_l2_rsn = qc_df.columns[22] # Column W
-                    
+                # Load the QC data, without the sheet's padding rows (no issue number)
+                qc_df, qc_padding_rows = drop_empty_qc_rows(pd.read_csv(qc_url))
+                if qc_padding_rows:
+                    st.caption(f"{len(qc_df):,} tickets in the QC sheet "
+                               f"({qc_padding_rows:,} rows with no issue number ignored).")
+
+                # Find the quality / reason columns by header (positions have drifted before)
+                qc_cols, qc_missing = find_qc_columns(qc_df.columns)
+                if not qc_missing:
+                    r_l1_col = qc_cols['before_l1']
+                    r_l2_col = qc_cols['before_l2']
+                    res_l1_col = qc_cols['after_l1']
+                    res_l2_col = qc_cols['after_l2']
+                    res_l1_rsn = qc_cols['reason_l1']
+                    res_l2_rsn = qc_cols['reason_l2']
+
+                    def _qc_lbl(text, col):
+                        """'L1 (Col Q)' - letter taken from where the column really is."""
+                        return f"{text} (Col {_sheet_col_letter(list(qc_df.columns).index(col))})"
+
+                    # A whitespace-only QC cell means "not checked yet", not a status
+                    for _qc_col in (r_l1_col, r_l2_col, res_l1_col, res_l2_col):
+                        qc_df[_qc_col] = qc_df[_qc_col].mask(_blank_cell(qc_df[_qc_col]))
+
                     # --- PRE-COMPUTE ALL COUNTS ---
                     r_l1_counts = qc_df[r_l1_col].value_counts().reset_index()
                     r_l1_counts.columns = ['Status', 'Count']
-                    r_l1_counts['Level'] = 'L1 (Col R)'
+                    r_l1_counts['Level'] = _qc_lbl('L1', r_l1_col)
                     
                     r_l2_counts = qc_df[r_l2_col].value_counts().reset_index()
                     r_l2_counts.columns = ['Status', 'Count']
-                    r_l2_counts['Level'] = 'L2 (Col S)'
+                    r_l2_counts['Level'] = _qc_lbl('L2', r_l2_col)
                     
-                    # Filter out "Not Evaluated" (case-insensitive) for Resolved tickets
-                    res_l1_clean = qc_df[~qc_df[res_l1_col].astype(str).str.lower().str.contains('not evaluated', na=False)]
-                    res_l1_counts = res_l1_clean[res_l1_col].value_counts().reset_index()
-                    res_l1_counts.columns = ['Status', 'Count']
-                    res_l1_counts['Level'] = 'L1 (Col T)'
-                    
-                    res_l2_clean = qc_df[~qc_df[res_l2_col].astype(str).str.lower().str.contains('not evaluated', na=False)]
-                    res_l2_counts = res_l2_clean[res_l2_col].value_counts().reset_index()
-                    res_l2_counts.columns = ['Status', 'Count']
-                    res_l2_counts['Level'] = 'L2 (Col U)'
+                    # --- WHICH TICKETS ARE RESOLVED ---
+                    # 'Resolved At' filled = resolved. It is the same basis the rest of the
+                    # dashboard uses for closed tickets, so the totals line up, and it is more
+                    # reliable than the status column, which the team doesn't always update.
+                    qc_resolved_col = find_resolved_at_col(qc_df.columns)
+                    if qc_resolved_col is not None:
+                        resolved_mask = ~_blank_cell(qc_df[qc_resolved_col])
+                        qc_df['_ResDate'] = parse_sheet_dates(qc_df[qc_resolved_col])
+                    else:
+                        resolved_mask = None
+                        qc_df['_ResDate'] = pd.NaT
 
-                    # --- COMPLETED vs PENDING QC ---
-                    # A ticket is eligible for RESOLVED quality check only once an
-                    # after-image has been uploaded, so that column defines the universe.
+                    # Fallback only: no 'Resolved At' column -> tickets with an after-image link.
+                    # The quality-check columns themselves mention "after image", so skip them.
+                    qc_role_cols = set(qc_cols.values())
                     after_img_idx = None
                     for i, c in enumerate(qc_df.columns):
                         h = str(c).strip().lower()
+                        if c in qc_role_cols or 'quality' in h:
+                            continue
                         if 'after' in h and ('image' in h or 'photo' in h or 'img' in h or 'pic' in h):
                             after_img_idx = i
                             break
                     if after_img_idx is None:
                         for i, c in enumerate(qc_df.columns):
-                            if 'after' in str(c).strip().lower():
+                            if c not in qc_role_cols and 'after' in str(c).strip().lower():
                                 after_img_idx = i
                                 break
 
-                    total_rows = len(qc_df)
-                    if after_img_idx is not None:
+                    if resolved_mask is not None:
+                        pass
+                    elif after_img_idx is not None:
                         after_vals = qc_df.iloc[:, after_img_idx].astype(str).str.strip()
                         resolved_mask = after_vals.str.contains('http', case=False, na=False)
-                        resolved_universe = int(resolved_mask.sum())
+                        st.warning("⚠️ No 'Resolved At' column found in the QC sheet, so resolved "
+                                   "tickets are taken to be those with an after-image link.")
                     else:
-                        resolved_universe = total_rows
-                        st.warning("⚠️ No 'after image' column found in the QC sheet, so pending counts "
-                                   "for resolved tickets are measured against every row.")
+                        resolved_mask = pd.Series(True, index=qc_df.index)
+                        st.warning("⚠️ No 'Resolved At' or 'after image' column found in the QC sheet, "
+                                   "so every row is treated as resolved.")
+                    qc_df['_IsResolved'] = resolved_mask
+
+                    # Resolved results: resolved tickets only, 'Not evaluated' left out
+                    def _resolved_counts(col, lvl):
+                        keep = resolved_mask & ~qc_df[col].astype(str).str.lower().str.contains(
+                            'not evaluated', na=False)
+                        out = qc_df.loc[keep, col].value_counts().reset_index()
+                        out.columns = ['Status', 'Count']
+                        out['Level'] = _qc_lbl(lvl, col)
+                        return out
+
+                    res_l1_counts = _resolved_counts(res_l1_col, 'L1')
+                    res_l2_counts = _resolved_counts(res_l2_col, 'L2')
+
+                    # Pending = tickets that are due a check and have no result yet:
+                    # raised -> every ticket with a blank before-image cell;
+                    # resolved -> tickets with 'Resolved At' filled and a blank after-image cell.
+                    pending_raised_l1 = int(qc_df[r_l1_col].isna().sum())
+                    pending_raised_l2 = int(qc_df[r_l2_col].isna().sum())
+                    pending_res_l1 = int((resolved_mask & qc_df[res_l1_col].isna()).sum())
+                    pending_res_l2 = int((resolved_mask & qc_df[res_l2_col].isna()).sum())
 
                     # --- 1. INDIVIDUAL DISTRIBUTION PIE CHARTS ---
                     st.markdown("### 📊 Overall L1 vs L2 Distribution")
                     
                     chart_configs = [
-                        ("Raised Tickets (L1)", r_l1_counts, total_rows),
-                        ("Raised Tickets (L2)", r_l2_counts, total_rows),
-                        ("Resolved Tickets (L1)", res_l1_counts, resolved_universe),
-                        ("Resolved Tickets (L2)", res_l2_counts, resolved_universe)
+                        ("Raised Tickets (L1)", r_l1_counts, pending_raised_l1),
+                        ("Raised Tickets (L2)", r_l2_counts, pending_raised_l2),
+                        ("Resolved Tickets (L1)", res_l1_counts, pending_res_l1),
+                        ("Resolved Tickets (L2)", res_l2_counts, pending_res_l2)
                     ]
                     qc_scopes_data = []
                     
                     pie_cols = st.columns(4)
                     
-                    for idx, (title, df_c, universe) in enumerate(chart_configs):
+                    for idx, (title, df_c, pending_val) in enumerate(chart_configs):
                         with pie_cols[idx]:
                             st.markdown(f"<p style='text-align: center; font-weight: bold;'>{title}</p>", unsafe_allow_html=True)
                             if not df_c.empty and df_c['Count'].sum() > 0:
@@ -1676,7 +1800,6 @@ def main():
                                 ).properties(height=320)
                                 
                                 st.altair_chart(pie, width="stretch")
-                                pending_val = max(int(universe) - int(total_val), 0)
                                 st.markdown(
                                     f"<p style='text-align: center; font-weight: bold; margin-top: -15px;'>"
                                     f"Completed: {total_val:,}</p>"
@@ -1690,7 +1813,7 @@ def main():
                             else:
                                 st.info("No data available.")
                                 qc_scopes_data.append({'title': title, 'counts': None,
-                                                       'completed': 0, 'pending': int(universe),
+                                                       'completed': 0, 'pending': int(pending_val),
                                                        'tidy': None})
                         
                     st.markdown("---")
@@ -1747,100 +1870,88 @@ def main():
                                     break
 
                         if qc_ticket_date is not None:
-                            qc_cat['_QCDate'] = pd.to_datetime(qc_cat[qc_ticket_date],
-                                                               dayfirst=True, errors='coerce')
+                            qc_cat['_QCDate'] = parse_sheet_dates(qc_cat[qc_ticket_date])
                         else:
                             qc_cat['_QCDate'] = pd.NaT
 
-                        qc_status_col = None
-                        for c in qc_df.columns:
-                            if 'status' in str(c).strip().lower():
-                                qc_status_col = c
-                                break
-
-                        fc1, fc2, fc3, fc4 = st.columns([2, 1, 1, 1.6])
+                        fc1, fc2, fc3 = st.columns([2, 1, 1])
                         with fc1:
                             qc_display_mode = st.radio(
                                 "Show as", ["% within category", "Ticket counts"],
                                 horizontal=True, key="qc_cat_mode"
                             )
-                        qc_years = sorted(qc_cat['_QCDate'].dropna().dt.year.unique().tolist(), reverse=True)
+                        # Raised tickets are dated by creation, resolved ones by 'Resolved At'
+                        qc_all_dates = pd.concat([qc_cat['_QCDate'],
+                                                  qc_cat.loc[qc_cat['_IsResolved'], '_ResDate']]).dropna()
+                        qc_years = sorted(qc_all_dates.dt.year.unique().tolist(), reverse=True)
                         with fc2:
                             qc_year_pick = st.selectbox("Year", ["All"] + [int(y) for y in qc_years],
                                                         key="qc_filter_year")
                         with fc3:
                             if qc_year_pick == "All":
-                                month_pool = sorted(qc_cat['_QCDate'].dropna().dt.month.unique().tolist())
+                                month_pool = sorted(qc_all_dates.dt.month.unique().tolist())
                             else:
-                                month_pool = sorted(qc_cat.loc[qc_cat['_QCDate'].dt.year == qc_year_pick,
-                                                               '_QCDate'].dropna().dt.month.unique().tolist())
+                                month_pool = sorted(qc_all_dates[qc_all_dates.dt.year == qc_year_pick]
+                                                    .dt.month.unique().tolist())
                             qc_month_pick = st.selectbox(
                                 "Month", ["All"] + [int(m) for m in month_pool],
                                 format_func=lambda m: "All" if m == "All" else calendar.month_name[int(m)],
                                 key="qc_filter_month"
                             )
 
-                        with fc4:
-                            res_status_pick = st.selectbox(
-                                "Resolved ticket status",
-                                ["Closed", "Submit for Approval", "Closed + Submit for Approval"],
-                                key="qc_res_status",
-                                help="Which ticket statuses count towards the RESOLVED quality check "
-                                     "tables below. Raised tables are unaffected."
-                            )
-                        if qc_status_col is None:
-                            st.warning("⚠️ No status column found in the QC sheet, so the resolved "
-                                       "status filter cannot be applied.")
-
-                        def _ticket_status_mask(frame, choice):
-                            """Rows whose ticket status matches the chosen resolved scope."""
-                            if qc_status_col is None or frame.empty:
-                                return pd.Series(True, index=frame.index)
-                            s = frame[qc_status_col].astype(str).str.strip().str.lower()
-                            closed = s.str.contains('closed') | s.str.contains('complied') | s.eq('resolved')
-                            sfa = s.str.contains('submit') & s.str.contains('approval')
-                            if choice == 'Closed':
-                                return closed
-                            if choice == 'Submit for Approval':
-                                return sfa
-                            return closed | sfa
+                        # Resolved QC scope = tickets with 'Resolved At' filled; results come
+                        # from the after-image QC columns. Ticket status is deliberately not used.
+                        if qc_resolved_col is not None:
+                            st.caption(f"Resolved = '{qc_resolved_col}' (Col "
+                                       f"{_sheet_col_letter(list(qc_df.columns).index(qc_resolved_col))}) is filled: "
+                                       f"{int(resolved_mask.sum()):,} tickets, dated by that column. "
+                                       f"Results from {_qc_lbl('L1', res_l1_col)} and "
+                                       f"{_qc_lbl('L2', res_l2_col)}; 'Not evaluated' is left out. "
+                                       "Raised tickets are dated by creation.")
 
                         normalise = qc_display_mode.startswith("%")
 
-                        if qc_year_pick != "All":
-                            qc_cat = qc_cat[qc_cat['_QCDate'].dt.year == qc_year_pick]
-                        if qc_month_pick != "All":
-                            qc_cat = qc_cat[qc_cat['_QCDate'].dt.month == qc_month_pick]
+                        # The monthly trend spans every month, so keep a copy before the
+                        # Year/Month filter narrows qc_cat.
+                        qc_cat_all = qc_cat.copy()
+
+                        def _in_period(frame, date_col):
+                            if qc_year_pick != "All":
+                                frame = frame[frame[date_col].dt.year == qc_year_pick]
+                            if qc_month_pick != "All":
+                                frame = frame[frame[date_col].dt.month == qc_month_pick]
+                            return frame
+
+                        qc_cat = _in_period(qc_cat_all, '_QCDate')                       # raised
+                        qc_cat_res = _in_period(qc_cat_all[qc_cat_all['_IsResolved']], '_ResDate').copy()
 
                         if qc_year_pick == "All" and qc_month_pick == "All":
-                            st.caption(f"Showing all {len(qc_cat):,} tickets.")
+                            st.caption(f"Showing all {len(qc_cat):,} raised and "
+                                       f"{len(qc_cat_res):,} resolved tickets.")
                         else:
                             period_label = " ".join(
                                 ([calendar.month_name[int(qc_month_pick)]] if qc_month_pick != "All" else [])
                                 + ([str(qc_year_pick)] if qc_year_pick != "All" else [])
                             )
-                            st.caption(f"Filtered to {period_label} - {len(qc_cat):,} ticket(s). "
+                            st.caption(f"Filtered to {period_label} - {len(qc_cat):,} ticket(s) raised, "
+                                       f"{len(qc_cat_res):,} resolved. "
                                        "The distribution charts above cover all months.")
 
-                        if qc_cat.empty:
+                        if qc_cat.empty and qc_cat_res.empty:
                             st.info("No tickets in the selected period.")
 
                         qc_scopes = {
-                            "Raised": [("L1 (Col R)", qc_cat, r_l1_col), ("L2 (Col S)", qc_cat, r_l2_col)],
+                            "Raised": [(_qc_lbl('L1', r_l1_col), qc_cat, r_l1_col), (_qc_lbl('L2', r_l2_col), qc_cat, r_l2_col)],
                             "Resolved": [
-                                ("L1 (Col T)",
-                                 qc_cat[_not_evaluated_mask(qc_cat, res_l1_col)
-                                        & _ticket_status_mask(qc_cat, res_status_pick)], res_l1_col),
-                                ("L2 (Col U)",
-                                 qc_cat[_not_evaluated_mask(qc_cat, res_l2_col)
-                                        & _ticket_status_mask(qc_cat, res_status_pick)], res_l2_col),
+                                (_qc_lbl('L1', res_l1_col),
+                                 qc_cat_res[_not_evaluated_mask(qc_cat_res, res_l1_col)], res_l1_col),
+                                (_qc_lbl('L2', res_l2_col),
+                                 qc_cat_res[_not_evaluated_mask(qc_cat_res, res_l2_col)], res_l2_col),
                             ],
                         }
 
                         for scope_name, levels in qc_scopes.items():
                             heading = f"#### {'🚨' if scope_name == 'Raised' else '🏁'} {scope_name} Tickets by Category"
-                            if scope_name == 'Resolved':
-                                heading += f" - {res_status_pick}"
                             st.markdown(heading)
                             lvl_cols = st.columns(2)
                             for lvl_idx, (lvl_label, frame, status_col) in enumerate(levels):
@@ -1917,11 +2028,164 @@ def main():
                                     )
 
 
+                        # --- Monthly trend ---
+                        st.markdown("---")
+                        st.markdown("### 📈 Monthly Quality Check Trend")
+
+                        qc_zone_col = next((c for c in qc_df.columns
+                                            if 'zone' in str(c).strip().lower()), None)
+                        tc1, tc2, tc3, tc4 = st.columns([1.3, 1, 1.4, 1.2])
+                        with tc1:
+                            trend_scope = st.radio("Tickets", ["Raised", "Resolved"],
+                                                   horizontal=True, key="qc_trend_scope")
+                        with tc2:
+                            trend_level = st.radio("Level", ["L1", "L2"],
+                                                   horizontal=True, key="qc_trend_level")
+                        with tc3:
+                            trend_cat = st.selectbox(
+                                "Category", ["All"] + sorted(qc_cat_all['QC Category'].unique()),
+                                key="qc_trend_cat")
+                        with tc4:
+                            zone_opts = []
+                            if qc_zone_col is not None:
+                                zone_vals = qc_cat_all[qc_zone_col].dropna().astype(str).str.strip()
+                                zone_opts = sorted({z for z in zone_vals if z and z.lower() != 'nan'},
+                                                   key=_natural_zone_key)
+                            trend_zone = st.selectbox("Zone", ["All"] + zone_opts, key="qc_trend_zone",
+                                                      disabled=qc_zone_col is None)
+                        if qc_zone_col is None:
+                            st.warning("⚠️ No zone column found in the QC sheet (a header containing "
+                                       "'Zone'), so the trend cannot be filtered by zone.")
+
+                        trend_col = {
+                            ('Raised', 'L1'): r_l1_col, ('Raised', 'L2'): r_l2_col,
+                            ('Resolved', 'L1'): res_l1_col, ('Resolved', 'L2'): res_l2_col,
+                        }[(trend_scope, trend_level)]
+
+                        tf = qc_cat_all
+                        if trend_cat != "All":
+                            tf = tf[tf['QC Category'] == trend_cat]
+                        if trend_zone != "All" and qc_zone_col is not None:
+                            tf = tf[tf[qc_zone_col].astype(str).str.strip() == trend_zone]
+                        if trend_scope == 'Resolved':
+                            tf = tf[tf['_IsResolved'] & _not_evaluated_mask(tf, trend_col)]
+                        trend_date = '_ResDate' if trend_scope == 'Resolved' else '_QCDate'
+                        t_status = tf[trend_col].astype(str).str.strip()
+                        tf = tf.assign(_Status=t_status)[tf[trend_col].notna() & (t_status != '')]
+                        tf = tf.assign(_Month=tf[trend_date].dt.to_period('M'))
+                        undated = int(tf['_Month'].isna().sum())
+                        tf = tf.dropna(subset=['_Month'])
+
+                        scope_note = (f"Resolved = '{qc_resolved_col}' filled. "
+                                      if trend_scope == 'Resolved' and qc_resolved_col else "")
+                        trend_date_label = (f"resolved date ('{qc_resolved_col}')"
+                                            if trend_scope == 'Resolved' and qc_resolved_col
+                                            else f"ticket creation date ('{qc_ticket_date}')")
+                        st.caption(
+                            f"{trend_scope} tickets, {trend_level} check, "
+                            f"{'all categories' if trend_cat == 'All' else trend_cat}, "
+                            f"{'all zones' if trend_zone == 'All' else trend_zone}: "
+                            f"{len(tf):,} checked ticket(s). {scope_note}"
+                            f"Months are by {trend_date_label}. "
+                            "The Year/Month filters above do not apply here; 'Show as' does."
+                            + (f" {undated:,} ticket(s) without a readable date are left out."
+                               if undated else "")
+                        )
+
+                        if qc_ticket_date is None:
+                            st.warning("⚠️ No date column found in the QC sheet (a header containing "
+                                       "'Created' or 'Date'), so a monthly trend cannot be drawn.")
+                        elif tf.empty:
+                            st.info("No quality-checked tickets match these filters.")
+                        else:
+                            ttidy = tf.groupby(['_Month', '_Status']).size().reset_index(name='Count')
+                            ttidy = ttidy.rename(columns={'_Status': 'Status'})
+                            ttidy['Month'] = ttidy['_Month'].dt.strftime('%b %Y')
+                            month_order = [p.strftime('%b %Y') for p in sorted(ttidy['_Month'].unique())]
+                            ttidy['Share %'] = (
+                                ttidy['Count'] / ttidy.groupby('_Month')['Count'].transform('sum') * 100
+                            ).round(1)
+
+                            t_y = alt.Y('Share %:Q', title='% of month', stack='zero',
+                                        scale=alt.Scale(domain=[0, 100])) if normalise \
+                                else alt.Y('Count:Q', title='Tickets', stack='zero')
+                            t_x = alt.X('Month:N', sort=month_order, title=None,
+                                        axis=alt.Axis(labelAngle=0, labelLimit=0))
+                            trend_chart = alt.Chart(ttidy.drop(columns=['_Month'])).mark_bar().encode(
+                                x=t_x,
+                                y=t_y,
+                                color=alt.Color('Status:N', legend=alt.Legend(
+                                    orient='bottom', title=None, labelFontSize=11, labelLimit=0)),
+                                tooltip=['Month', 'Status', 'Count', 'Share %']
+                            )
+
+                            # Overall % Correct per month for the same filters, drawn over the bars.
+                            # Denominator = every checked result in the month (same as the table).
+                            t_correct_status = _correct_status_col(ttidy['Status'].unique())
+                            if t_correct_status is not None:
+                                m_tot = ttidy.groupby('Month')['Count'].sum()
+                                m_cor = ttidy[ttidy['Status'] == t_correct_status].groupby('Month')['Count'].sum()
+                                correct_df = pd.DataFrame({'Month': m_tot.index, 'Checked': m_tot.values})
+                                correct_df['Correct'] = correct_df['Month'].map(m_cor).fillna(0).astype(int)
+                                correct_df['% Correct'] = (correct_df['Correct'] / correct_df['Checked'] * 100).round(1)
+                                correct_df['Label'] = correct_df['% Correct'].map(lambda v: f"{v:.0f}%")
+                                # Join the points in calendar order, not alphabetical ('Nov' < 'Oct' < 'Sep')
+                                correct_df['MonthIdx'] = correct_df['Month'].map(
+                                    {m: i for i, m in enumerate(month_order)})
+                                correct_df = correct_df.sort_values('MonthIdx').reset_index(drop=True)
+
+                                # In % mode the bars already run 0-100, so share that axis;
+                                # in count mode the line gets its own 0-100% axis on the right.
+                                line_y = alt.Y('% Correct:Q', scale=alt.Scale(domain=[0, 100]),
+                                               title=None if normalise else '% Correct',
+                                               axis=None if normalise else alt.Axis(orient='right'))
+                                line_base = alt.Chart(correct_df).encode(
+                                    x=t_x, y=line_y,
+                                    tooltip=['Month', 'Correct', 'Checked',
+                                             alt.Tooltip('% Correct:Q', format='.1f')]
+                                )
+                                correct_line = (
+                                    line_base.mark_line(color='#16202A', strokeWidth=2.5)
+                                             .encode(order='MonthIdx:Q')
+                                    + line_base.mark_point(color='#16202A', filled=True, size=70)
+                                    + line_base.mark_text(dy=-12, fontSize=12, fontWeight='bold',
+                                                          color='#16202A').encode(text='Label:N')
+                                )
+                                trend_chart = alt.layer(trend_chart, correct_line)
+                                if not normalise:
+                                    trend_chart = trend_chart.resolve_scale(y='independent')
+
+                            st.altair_chart(trend_chart.properties(height=340), width="stretch")
+                            if t_correct_status is not None:
+                                st.caption("Black line: % Correct - tickets marked Correct as a share of "
+                                           "all checked tickets that month, for the filters above.")
+                            else:
+                                st.caption("No 'Correct' results for these filters, so there is no "
+                                           "% Correct line.")
+
+                            t_pivot = ttidy.pivot_table(index='_Month', columns='Status', values='Count',
+                                                        aggfunc='sum', fill_value=0).sort_index()
+                            t_pivot.index = [p.strftime('%b %Y') for p in t_pivot.index]
+                            t_pivot.loc['All months'] = t_pivot.sum()
+                            t_pivot['Total'] = t_pivot.sum(axis=1)
+                            t_correct = _correct_status_col(t_pivot.columns)
+                            if t_correct is not None:
+                                t_pivot['% Correct'] = (
+                                    t_pivot[t_correct] / t_pivot['Total'].replace(0, pd.NA) * 100
+                                ).astype(float).round(1)
+                            st.dataframe(
+                                t_pivot, width="stretch",
+                                column_config={"% Correct": st.column_config.NumberColumn(format="%.1f%%")}
+                            )
+
                         # --- Reasons, broken down by subcategory ---
                         st.markdown("---")
                         st.markdown("##### 📝 Reasons for Resolved Quality Checks by Subcategory")
 
-                        qc_cat['QC Subcategory'] = raw_cat.replace(
+                        # Reasons belong to the resolved check, so use the resolved tickets
+                        # (Resolved At filled, in the selected period).
+                        qc_reason_df = qc_cat_res.copy()
+                        qc_reason_df['QC Subcategory'] = raw_cat.replace(
                             {'': 'Blank', 'nan': 'Blank', 'None': 'Blank'}
                         )
 
@@ -1932,15 +2196,15 @@ def main():
                             out.columns = [label, 'Count']
                             return out
 
-                        reason_cats = sorted(qc_cat['QC Category'].unique())
+                        reason_cats = sorted(qc_reason_df['QC Category'].unique())
                         chosen_cat = st.selectbox("Category", reason_cats, key="qc_reason_cat")
-                        cat_scope = qc_cat[qc_cat['QC Category'] == chosen_cat]
+                        cat_scope = qc_reason_df[qc_reason_df['QC Category'] == chosen_cat]
 
                         subs_with_reasons = 0
                         for sub in sorted(cat_scope['QC Subcategory'].unique()):
                             sub_df = cat_scope[cat_scope['QC Subcategory'] == sub]
-                            l1_sub = _reason_counts(sub_df, res_l1_rsn, 'L1 Reason (Col V)')
-                            l2_sub = _reason_counts(sub_df, res_l2_rsn, 'L2 Reason (Col W)')
+                            l1_sub = _reason_counts(sub_df, res_l1_rsn, _qc_lbl('L1 Reason', res_l1_rsn))
+                            l2_sub = _reason_counts(sub_df, res_l2_rsn, _qc_lbl('L2 Reason', res_l2_rsn))
                             if l1_sub.empty and l2_sub.empty:
                                 continue
                             subs_with_reasons += 1
@@ -1986,7 +2250,7 @@ def main():
                         try:
                             qc_pdf_bytes = build_qc_pdf(qc_scopes_data, qc_report_date, qc_city_name,
                                                         period_label=qc_pdf_period,
-                                                        resolved_status_label=res_status_pick)
+                                                        resolved_status_label=None)
                             st.download_button(
                                 "📄 Download QC Report (PDF)",
                                 data=qc_pdf_bytes,
@@ -2004,7 +2268,9 @@ def main():
                         st.error(f"⚠️ Could not build the category-wise QC breakdown: {cat_err}")
 
                 else:
-                    st.error("⚠️ The linked Google Sheet does not have enough columns. The tool requires data extending at least up to Column W (23 columns).")
+                    st.error("⚠️ The Quality Check sheet is missing these columns (matched by header): "
+                             + ", ".join(f"'{m}'" for m in qc_missing)
+                             + ". Headers need before/after or reason, plus L1 or L2.")
                     
             except Exception as e:
                 st.error(f"❌ Could not load or parse the Quality Check sheet: {e}")
@@ -2741,18 +3007,15 @@ def main():
                                     type="primary"
                                 )
                             with dl2:
-                                detail_status = st.selectbox(
-                                    "Quality check: tickets counted",
-                                    ["Closed", "Submit for Approval", "Closed + Submit for Approval"],
-                                    key="detail_qc_status"
-                                )
-                                qc_splits = load_qc_resolved_split(cat_map, detail_status)
+                                qc_splits = load_qc_resolved_split(cat_map)
                                 if not qc_splits:
                                     st.caption("ℹ️ Quality check data unavailable - the detailed report "
                                                "will be produced without the QC section.")
                                 detailed_bytes = build_detailed_pdf(
                                     cat_table, zone_tables, report_date, city_name,
-                                    qc_splits=qc_splits, qc_status_label=detail_status
+                                    qc_splits=qc_splits,
+                                    qc_status_label="every ticket with an after-image QC result "
+                                                    "(ticket status not used)"
                                 )
                                 st.download_button(
                                     "📘 Download Detailed Report (PDF)",
