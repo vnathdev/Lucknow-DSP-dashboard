@@ -398,6 +398,23 @@ def parse_sheet_dates(series):
     return pd.to_datetime(series, dayfirst=True, errors='coerce', format='mixed')
 
 
+def find_status_name_col(columns):
+    """The QC sheet's ticket status column (header 'Status Name', Col K)."""
+    for c in columns:
+        if norm_key(c) in ('status name', 'status'):
+            return c
+    return None
+
+
+def qc_resolved_mask(qc):
+    """Resolved = Status Name (Col K) in RESOLVED_STATUSES; None if no status column."""
+    col = find_status_name_col(qc.columns)
+    if col is None:
+        return None
+    resolved = {norm_key(x) for x in RESOLVED_STATUSES}
+    return qc[col].astype(str).map(norm_key).isin(resolved)
+
+
 def find_resolved_at_col(columns):
     """The QC sheet's 'Resolved At' column (header 'resolved' + at/date/on/time)."""
     for c in columns:
@@ -758,7 +775,7 @@ def load_qc_resolved_l2(cat_map):
     """Checked resolved tickets from the QC sheet, one row each:
     Category, Zone, Status (after-image L2 result), ResDate.
 
-    Resolved = 'Resolved At' filled (the dashboard's basis for closed tickets);
+    Resolved = Status Name (Col K) in RESOLVED_STATUSES, else 'Resolved At' filled;
     'Not evaluated' and blank results are left out; ticket status is not used.
     Reads the sheet directly so the detailed report doesn't depend on the
     Quality Check view having been opened. Returns None if it can't be built.
@@ -782,8 +799,10 @@ def load_qc_resolved_l2(cat_map):
     categories = qc.iloc[:, best_idx].astype(str).map(norm_key).map(cat_map).fillna("Others")
 
     resolved_col = find_resolved_at_col(qc.columns)
-    resolved = (~_blank_cell(qc[resolved_col]) if resolved_col is not None
-                else pd.Series(True, index=qc.index))
+    resolved = qc_resolved_mask(qc)
+    if resolved is None:
+        resolved = (~_blank_cell(qc[resolved_col]) if resolved_col is not None
+                    else pd.Series(True, index=qc.index))
     zone_col = next((c for c in qc.columns if 'zone' in str(c).strip().lower()), None)
 
     evaluated = ~qc[col].astype(str).str.lower().str.contains('not evaluated', na=False)
@@ -1857,15 +1876,18 @@ def main():
                     r_l2_counts['Level'] = _qc_lbl('L2', r_l2_col)
                     
                     # --- WHICH TICKETS ARE RESOLVED ---
-                    # 'Resolved At' filled = resolved. It is the same basis the rest of the
-                    # dashboard uses for closed tickets, so the totals line up, and it is more
-                    # reliable than the status column, which the team doesn't always update.
+                    # Resolved = Status Name (Col K) is Resolved / Closed-Complied (Vishnu's
+                    # call, Dec 2026). 'Resolved At' still dates them, and is the fallback
+                    # basis if the status column is missing.
                     qc_resolved_col = find_resolved_at_col(qc_df.columns)
+                    resolved_mask = qc_resolved_mask(qc_df)
                     if qc_resolved_col is not None:
-                        resolved_mask = ~_blank_cell(qc_df[qc_resolved_col])
+                        if resolved_mask is None:
+                            resolved_mask = ~_blank_cell(qc_df[qc_resolved_col])
+                            st.warning("⚠️ No 'Status Name' column found in the QC sheet, so "
+                                       "resolved tickets are those with 'Resolved At' filled.")
                         qc_df['_ResDate'] = parse_sheet_dates(qc_df[qc_resolved_col])
                     else:
-                        resolved_mask = None
                         qc_df['_ResDate'] = pd.NaT
 
                     # Fallback only: no 'Resolved At' column -> tickets with an after-image link.
@@ -2055,12 +2077,16 @@ def main():
                                 key="qc_filter_month"
                             )
 
-                        # Resolved QC scope = tickets with 'Resolved At' filled; results come
-                        # from the after-image QC columns. Ticket status is deliberately not used.
-                        if qc_resolved_col is not None:
-                            st.caption(f"Resolved = '{qc_resolved_col}' (Col "
-                                       f"{_sheet_col_letter(list(qc_df.columns).index(qc_resolved_col))}) is filled: "
-                                       f"{int(resolved_mask.sum()):,} tickets, dated by that column. "
+                        # Resolved QC scope = Status Name (Col K) Resolved / Closed-Complied;
+                        # results come from the after-image QC columns.
+                        status_name_col = find_status_name_col(qc_df.columns)
+                        if status_name_col is not None:
+                            date_note = (f"dated by '{qc_resolved_col}'" if qc_resolved_col is not None
+                                         else "undated")
+                            st.caption(f"Resolved = '{status_name_col}' (Col "
+                                       f"{_sheet_col_letter(list(qc_df.columns).index(status_name_col))}) is "
+                                       f"{' or '.join(RESOLVED_STATUSES)}: "
+                                       f"{int(resolved_mask.sum()):,} tickets, {date_note}. "
                                        f"Results from {_qc_lbl('L1', res_l1_col)} and "
                                        f"{_qc_lbl('L2', res_l2_col)}; 'Not evaluated' is left out. "
                                        "Raised tickets are dated by creation.")

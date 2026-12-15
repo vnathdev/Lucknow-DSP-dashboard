@@ -192,12 +192,13 @@ charts in the same report; `_add_total_row`;
   U/V reasons.
 - Filters sit on one row: display mode (% default), Year, Month (both "All" by
   default).
-- **Resolved = `Resolved At` (Col AQ) is filled**: not ticket status, not the
-  after-image link (Vishnu's call, Dec 2026). It's the basis the rest of the
-  dashboard uses for closed tickets, so totals match. Found by header via
-  `find_resolved_at_col()`; falls back to the after-image link with a warning.
-  Results come from S/T for those tickets (`Not evaluated` excluded); pending =
-  Resolved At filled and S/T blank. Applies to the donuts, category tables,
+- **Resolved = `Status Name` (Col K) is in `RESOLVED_STATUSES`** (Resolved /
+  Closed-Complied), via `qc_resolved_mask()` (Vishnu's call, 15 Dec 2026; it was
+  `Resolved At` filled before, which counted ~1,200 tickets incl. Re-Open and SFA,
+  vs ~815 by status). `Resolved At` (Col AQ, `find_resolved_at_col()`) still
+  dates resolved tickets, and is the fallback basis if Col K is missing; then the
+  after-image link. Results come from S/T for those tickets (`Not evaluated`
+  excluded); pending = resolved and S/T blank. Applies to the donuts, category tables,
   reasons, trend, QC PDF and `load_qc_resolved_l2()`.
   - The "Resolved ticket status" filter (Closed / SFA / both) was removed: the team
     doesn't always update the status column. Don't reintroduce it.
