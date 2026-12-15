@@ -418,6 +418,19 @@ def _correct_status_col(columns):
     return None
 
 
+QC_STATUS_COLORS = {
+    'correct': '#2E8B57', 'incorrect': '#D9534F', 'wip': '#F0AD4E',
+    'parked for discussion': '#5B9BD5', 'raised in wrong category': '#8E6BB8',
+    'not feasible': '#9E9E9E', 'ai generated': '#E377C2', 'repeat': '#8C564B',
+    'not evaluated': '#BDBDBD',
+}
+
+
+def _qc_status_color(status, i, palette):
+    """Same status, same colour in every QC chart; unknown statuses fall back to the palette."""
+    return QC_STATUS_COLORS.get(str(status).strip().lower(), palette[i % len(palette)])
+
+
 def _qc_chart_png(kind, data, title=""):
     """Render a QC chart to PNG bytes for embedding in the PDF.
     kind 'donut' expects a DataFrame with Status/Count; kind 'bar' expects
@@ -429,13 +442,49 @@ def _qc_chart_png(kind, data, title=""):
     buf = io.BytesIO()
     palette = plt.get_cmap('tab20').colors
 
-    if kind == 'donut':
+    if kind == 'trend':
+        # data: Month (label), MonthIdx (calendar order), Status, Count.
+        # Stacked bars = each status as % of the month; line = % Correct.
+        pivot = data.pivot_table(index=['MonthIdx', 'Month'], columns='Status',
+                                 values='Count', aggfunc='sum', fill_value=0).sort_index()
+        months = [m for _, m in pivot.index]
+        totals = pivot.sum(axis=1).replace(0, 1)
+        pct = pivot.div(totals, axis=0) * 100
+        fig, ax = plt.subplots(figsize=(7.2, 3.6), dpi=150)
+        x = list(range(len(months)))
+        bottom = [0] * len(months)
+        for i, status in enumerate(pct.columns):
+            vals = pct[status].tolist()
+            ax.bar(x, vals, bottom=bottom, width=0.6, label=str(status),
+                   color=_qc_status_color(status, i, palette))
+            bottom = [b + v for b, v in zip(bottom, vals)]
+        correct = _correct_status_col(pct.columns)
+        if correct is not None:
+            line = pct[correct].tolist()
+            ax.plot(x, line, color='#16202A', linewidth=2, marker='o', markersize=4,
+                    label='% Correct', zorder=5)
+            for xi, v in zip(x, line):
+                ax.annotate(f"{v:.0f}%", (xi, v), textcoords='offset points', xytext=(0, 6),
+                            ha='center', fontsize=8, fontweight='bold', color='#16202A',
+                            bbox=dict(boxstyle='round,pad=0.15', fc='white', ec='none', alpha=0.8))
+        ax.set_xticks(x)
+        ax.set_xticklabels(months)
+        ax.set_ylabel('% of month', fontsize=9)
+        ax.set_ylim(0, 105)
+        ax.tick_params(axis='both', labelsize=8)
+        ax.spines[['top', 'right']].set_visible(False)
+        ax.legend(fontsize=7, frameon=False, ncol=4,
+                  loc='upper center', bbox_to_anchor=(0.5, -0.1))
+        if title:
+            ax.set_title(title, fontsize=10, fontweight='bold')
+    elif kind == 'donut':
         fig, ax = plt.subplots(figsize=(4.2, 3.4), dpi=150)
         counts = data['Count'].tolist()
         labels = [str(s) for s in data['Status'].tolist()]
         total = sum(counts)
         wedges, _ = ax.pie(counts, startangle=90, counterclock=False,
-                           colors=palette[:len(counts)], wedgeprops=dict(width=0.42))
+                           colors=[_qc_status_color(l, i, palette) for i, l in enumerate(labels)],
+                           wedgeprops=dict(width=0.42))
         ax.set_aspect('equal')
         legend_labels = [f"{l} - {c} ({c / total * 100:.1f}%)" if total else l
                          for l, c in zip(labels, counts)]
@@ -455,7 +504,7 @@ def _qc_chart_png(kind, data, title=""):
         for i, status in enumerate(pct.columns):
             vals = pct[status].tolist()
             ax.bar(pct.index.astype(str), vals, bottom=bottom,
-                   label=str(status), color=palette[i % len(palette)])
+                   label=str(status), color=_qc_status_color(status, i, palette))
             bottom = [b + v for b, v in zip(bottom, vals)]
         ax.set_ylabel('% of category', fontsize=9)
         ax.set_ylim(0, 100)
@@ -474,18 +523,20 @@ def _qc_chart_png(kind, data, title=""):
 
 
 def build_qc_pdf(qc_scopes_data, report_date, city_name="Lucknow Nagar Nigam", period_label=None,
-                 resolved_status_label=None):
+                 resolved_status_label=None, trend=None, zone_tables=None):
     """Renders the Quality Check module to PDF bytes.
 
     qc_scopes_data: list of dicts, each with
         title, completed, pending, counts (Status/Count df), tidy (Category/Status/Count df or None)
+    trend: resolved-ticket monthly results (Month, MonthIdx, Status, Count), drawn first.
+    zone_tables: {heading: DataFrame indexed by zone, one column per status}, drawn last.
     """
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
     from reportlab.lib.units import mm
     from reportlab.platypus import (SimpleDocTemplate, Paragraph, Spacer, Table,
-                                    TableStyle, Image, KeepTogether)
+                                    TableStyle, Image, KeepTogether, CondPageBreak)
     from reportlab.lib.utils import ImageReader
 
     def sized_image(buf, max_w, max_h):
@@ -552,8 +603,50 @@ def build_qc_pdf(qc_scopes_data, report_date, city_name="Lucknow Nagar Nigam", p
         story.append(Paragraph(f"Resolved tickets counted: {resolved_status_label}", h_period))
     if period_label:
         story.append(Paragraph(
-            "Category-wise figures reflect the period above; "
-            "the completion status and distribution charts cover all months.", h_note))
+            "Category-wise and zone-wise figures reflect the period above; the monthly trend, "
+            "completion status and distribution charts cover all months.", h_note))
+
+    # Status tables have many narrow columns: a smaller header font keeps words
+    # like 'Discussion' and 'Generated' whole instead of breaking mid-word.
+    h_cell_sm = ParagraphStyle('HCellSm', parent=h_cell, fontSize=7.5, leading=9)
+
+    def status_count_table(pivot, first_label, total_label="Total"):
+        """pivot: index = row labels, columns = statuses. Adds Total, % Correct and a total row."""
+        pivot = pivot.copy()
+        pivot['Total'] = pivot.sum(axis=1)
+        correct_col = _correct_status_col(pivot.columns)
+        headers = [first_label] + [str(c) for c in pivot.columns]
+        if correct_col is not None:
+            headers.append('% Correct')
+        rows = [[Paragraph(h, h_cell_sm) for h in headers]]
+        def pct_cell(cor, tot):
+            return f"{cor / tot * 100:.1f}%" if tot else "-"
+        for idx, r in pivot.iterrows():
+            row = [str(idx)] + [f"{int(v):,}" for v in r.tolist()]
+            if correct_col is not None:
+                row.append(pct_cell(int(r[correct_col]), int(r['Total'])))
+            rows.append(row)
+        tot_row = [total_label] + [f"{int(pivot[c].sum()):,}" for c in pivot.columns]
+        if correct_col is not None:
+            tot_row.append(pct_cell(int(pivot[correct_col].sum()), int(pivot['Total'].sum())))
+        rows.append(tot_row)
+        n_val = len(headers) - 1
+        first_w = 26
+        val_w = min(24, (178 - first_w) / max(n_val, 1))
+        return styled_table(rows, [first_w * mm] + [val_w * mm] * n_val, total_row=True)
+
+    # --- Monthly trend of resolved-ticket quality, first thing in the report ---
+    if trend is not None and not trend.empty:
+        story.append(Paragraph("Monthly quality check trend - resolved tickets", h_sec))
+        story.append(Paragraph("Each bar is one month's checked resolved tickets, by resolved date; "
+                               "the line is % Correct.", h_note))
+        story.append(sized_image(_qc_chart_png('trend', trend), 168 * mm, 82 * mm))
+        tr_pivot = trend.pivot_table(index=['MonthIdx', 'Month'], columns='Status',
+                                     values='Count', aggfunc='sum', fill_value=0).sort_index()
+        tr_pivot.index = [m for _, m in tr_pivot.index]
+        tr_pivot.columns.name = None
+        story.append(status_count_table(tr_pivot, 'Month', 'All months'))
+        story.append(Spacer(1, 8))
 
     # --- Completion summary across all four scopes ---
     story.append(Paragraph("Quality check completion status", h_sec))
@@ -603,7 +696,7 @@ def build_qc_pdf(qc_scopes_data, report_date, city_name="Lucknow Nagar Nigam", p
             headers = ['Category'] + [str(c) for c in pivot.columns]
             if correct_col is not None:
                 headers.append('% Correct')
-            cat_rows = [[Paragraph(h, h_cell) for h in headers]]
+            cat_rows = [[Paragraph(h, h_cell_sm) for h in headers]]
             for cat, r in pivot.iterrows():
                 row = [str(cat)] + [f"{int(v):,}" for v in r.tolist()]
                 if correct_col is not None:
@@ -633,35 +726,48 @@ def build_qc_pdf(qc_scopes_data, report_date, city_name="Lucknow Nagar Nigam", p
 
             n_val_cols = len(headers) - 1
             cat_block.append(styled_table(
-                cat_rows, [40 * mm] + [min(26, 128 / max(n_val_cols, 1)) * mm] * n_val_cols,
+                cat_rows, [28 * mm] + [min(26, 150 / max(n_val_cols, 1)) * mm] * n_val_cols,
                 total_row=True, bold_last_n=bold_rows))
             story.append(KeepTogether(cat_block))
 
         story.append(Spacer(1, 8))
+
+    # --- Zone-wise resolved quality, overall and per category ---
+    if zone_tables:
+        story.append(CondPageBreak(60 * mm))
+        story.append(Paragraph("Zone-wise quality check - resolved tickets", h_sec))
+        for heading, z_pivot in zone_tables.items():
+            if z_pivot is None or z_pivot.empty:
+                continue
+            # Room for the heading and a few rows; the table itself may split
+            # across pages with its header row repeated.
+            story.append(CondPageBreak(42 * mm))
+            story.append(Paragraph(heading, h_sub2))
+            story.append(status_count_table(z_pivot, 'Zone'))
+            story.append(Spacer(1, 6))
 
     doc.build(story)
     buffer.seek(0)
     return buffer.getvalue()
 
 @st.cache_data(ttl=600)
-def load_qc_resolved_split(cat_map):
-    """Resolved L1/L2 quality check counts, split by main category.
+def load_qc_resolved_l2(cat_map):
+    """Checked resolved tickets from the QC sheet, one row each:
+    Category, Zone, Status (after-image L2 result), ResDate.
 
-    A ticket counts as resolved when its 'Resolved At' cell is filled (the same
-    basis the rest of the dashboard uses for closed tickets), and its result is read
-    from the after-image QC column. Ticket status is not used.
-
-    Reads the QC sheet directly so the detailed report can include QC figures
-    without the user visiting the Quality Check view first. Returns
-    {"Resolved L1": tidy_df, ...} with Category/Status/Count columns.
+    Resolved = 'Resolved At' filled (the dashboard's basis for closed tickets);
+    'Not evaluated' and blank results are left out; ticket status is not used.
+    Reads the sheet directly so the detailed report doesn't depend on the
+    Quality Check view having been opened. Returns None if it can't be built.
     """
     qc_url = get_google_sheet_url(QC_SHEET_URL)
     if not qc_url or not cat_map:
-        return {}
+        return None
     qc, _ = drop_empty_qc_rows(pd.read_csv(qc_url))
     qc_cols, _ = find_qc_columns(qc.columns)
-    if 'after_l1' not in qc_cols and 'after_l2' not in qc_cols:
-        return {}
+    col = qc_cols.get('after_l2')
+    if col is None:
+        return None
 
     # Subcategory column = the one whose values best match the mapping sheet
     mapping_keys = set(cat_map.keys())
@@ -669,34 +775,41 @@ def load_qc_resolved_split(cat_map):
               for i in range(len(qc.columns))]
     best_idx = int(max(range(len(scores)), key=lambda i: scores[i]))
     if scores[best_idx] == 0:
-        return {}
+        return None
     categories = qc.iloc[:, best_idx].astype(str).map(norm_key).map(cat_map).fillna("Others")
 
     resolved_col = find_resolved_at_col(qc.columns)
     resolved = (~_blank_cell(qc[resolved_col]) if resolved_col is not None
                 else pd.Series(True, index=qc.index))
+    zone_col = next((c for c in qc.columns if 'zone' in str(c).strip().lower()), None)
 
-    out = {}
-    for label, col in [("Resolved L1", qc_cols.get('after_l1')),
-                       ("Resolved L2", qc_cols.get('after_l2'))]:
-        if col is None:
-            continue
-        evaluated = ~qc[col].astype(str).str.lower().str.contains('not evaluated', na=False)
-        keep = resolved & evaluated & ~_blank_cell(qc[col])
-        if not keep.any():
-            continue
-        tidy = (pd.DataFrame({'Category': categories[keep], 'Status': qc.loc[keep, col]})
-                .groupby(['Category', 'Status']).size().reset_index(name='Count'))
-        tidy = tidy[tidy['Count'] > 0]
-        if not tidy.empty:
-            out[label] = tidy
-    return out
+    evaluated = ~qc[col].astype(str).str.lower().str.contains('not evaluated', na=False)
+    keep = resolved & evaluated & ~_blank_cell(qc[col])
+    out = pd.DataFrame({
+        'Category': categories[keep],
+        'Zone': qc.loc[keep, zone_col].astype(str).str.strip() if zone_col is not None else "",
+        'Status': qc.loc[keep, col].astype(str).str.strip(),
+        'ResDate': (parse_sheet_dates(qc.loc[keep, resolved_col]) if resolved_col is not None
+                    else pd.NaT),
+    })
+    return out if not out.empty else None
+
+
+def _quality_pct(frame, by=None):
+    """% Correct of checked resolved tickets: {group: pct} if by is given, else a scalar."""
+    correct = frame['Status'].str.strip().str.lower().eq('correct')
+    if by is None:
+        return round(correct.mean() * 100, 1) if len(frame) else None
+    keys = frame[by].map(norm_key)
+    return (correct.groupby(keys).mean() * 100).round(1).to_dict()
 
 
 def build_detailed_pdf(cat_table, zone_tables, report_date, city_name="Lucknow Nagar Nigam",
-                       qc_splits=None, qc_status_label="Closed"):
-    """Detailed report: category share pies, the standard status tables, and the
-    L1/L2 resolved quality check split by category."""
+                       qc_resolved=None):
+    """Detailed report: category share pies, the standard status tables (with a
+    Quality % column when QC data is available), and the resolved quality check:
+    monthly trend, then split by category. qc_resolved is load_qc_resolved_l2()'s
+    frame (after-image L2 results of resolved tickets) or None."""
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
@@ -749,18 +862,34 @@ def build_detailed_pdf(cat_table, zone_tables, report_date, city_name="Lucknow N
         tbl.setStyle(TableStyle(style))
         return tbl
 
-    def status_table(df_table, headers):
+    def status_table(df_table, headers, quality=None, quality_total=None):
+        """quality: {norm_key(row label): % Correct}; quality_total for the Total row.
+        With quality given, a 'Quality %' column is added at the end."""
+        if quality is not None:
+            headers = headers + ['Quality %']
         rows = [[Paragraph(h, h_cell) for h in headers]]
-        for _, r in df_table.iterrows():
-            rows.append([
+        last = len(df_table) - 1
+        for n, (_, r) in enumerate(df_table.iterrows()):
+            row = [
                 str(r.iloc[0]),
                 f"{int(r['Raised']):,}",
                 f"{int(r['Closed']):,}",
                 f"{int(r['Submit for Approval']):,}",
                 f"{int(r['Pending']):,}",
                 f"{r['% Closure']:.2f}%"
-            ])
+            ]
+            if quality is not None:
+                q = quality_total if n == last else quality.get(norm_key(r.iloc[0]))
+                row.append(f"{q:.1f}%" if q is not None else "-")
+            rows.append(row)
+        if quality is not None:
+            return styled_table(rows, [36 * mm] + [23.6 * mm] * 6, total_row=True)
         return styled_table(rows, [42 * mm] + [26 * mm] * 5, total_row=True)
+
+    has_qc = qc_resolved is not None and not qc_resolved.empty
+    q_by_cat = _quality_pct(qc_resolved, 'Category') if has_qc else None
+    q_overall = _quality_pct(qc_resolved) if has_qc else None
+    quality_note = "Quality % = share of quality-checked resolved tickets whose after-image check is Correct"
 
     story = [
         Paragraph(city_name, h_city),
@@ -797,74 +926,98 @@ def build_detailed_pdf(cat_table, zone_tables, report_date, city_name="Lucknow N
 
     # --- 2. Standard status tables ---
     story.append(Paragraph("Dispersed sources ticket resolution status", h_sec))
+    if has_qc:
+        story.append(Paragraph(quality_note, h_note))
     story.append(status_table(
         _add_total_row(cat_table, 'Category'),
         ['Category', 'Tickets raised', 'Tickets closed', 'Submit for approval',
-         'Tickets pending', '% closure']))
+         'Tickets pending', '% closure'],
+        quality=q_by_cat, quality_total=q_overall))
     story.append(Spacer(1, 6))
 
     for category, zt in zone_tables.items():
+        if has_qc:
+            cat_qc = qc_resolved[qc_resolved['Category'] == category]
+            q_zone = _quality_pct(cat_qc, 'Zone')
+            q_zone_total = _quality_pct(cat_qc)
+        else:
+            q_zone, q_zone_total = None, None
         block = [Paragraph(f"{category} Ticket status", h_sec),
                  status_table(_add_total_row(zt, 'Zone'),
                               ['Zone', 'Raised', 'Closed', 'Submit for Approval',
-                               'Pending', '% Closure']),
+                               'Pending', '% Closure'],
+                              quality=q_zone, quality_total=q_zone_total),
                  Spacer(1, 6)]
         story.append(KeepTogether(block))
 
-    # --- 3. Quality check split for resolved tickets ---
-    if qc_splits:
-        # Break first unless there is room for the heading AND a full block, so the
+    # --- 3. Quality check of resolved tickets (after-image check) ---
+    if has_qc:
+        # Break first unless there is room for the heading AND the chart, so the
         # heading is never stranded at the foot of a page.
         story.append(CondPageBreak(125 * mm))
-        story.append(Paragraph("Resolved ticket quality check by category", h_sec))
-        story.append(Paragraph(f"Tickets counted: {qc_status_label}", h_note))
-        for label, tidy in qc_splits.items():
-            pivot = tidy.pivot_table(index='Category', columns='Status',
-                                     values='Count', aggfunc='sum', fill_value=0)
-            pivot['Total'] = pivot.sum(axis=1)
-            correct_col = _correct_status_col(pivot.columns)
-            headers = ['Category'] + [str(c) for c in pivot.columns]
-            if correct_col is not None:
-                headers.append('% Correct')
-            rows = [[Paragraph(h, h_cell) for h in headers]]
-            for cat, r in pivot.iterrows():
-                row = [str(cat)] + [f"{int(v):,}" for v in r.tolist()]
-                if correct_col is not None:
-                    tot = int(r['Total'])
-                    row.append(f"{int(r[correct_col]) / tot * 100:.1f}%" if tot else "-")
-                rows.append(row)
-            totals = ['Total'] + [f"{int(pivot[c].sum()):,}" for c in pivot.columns]
-            if correct_col is not None:
-                grand = int(pivot['Total'].sum())
-                totals.append(f"{int(pivot[correct_col].sum()) / grand * 100:.1f}%" if grand else "-")
-            rows.append(totals)
+        story.append(Paragraph("Resolved ticket quality check", h_sec))
+        story.append(Paragraph(quality_note, h_note))
 
-            bold_rows = 1
-            st_slice = _short_term_slice(pivot)
-            if st_slice is not None:
-                st_label = ParagraphStyle('STCell2', parent=styles['Normal'], fontSize=8,
-                                          leading=9.5, fontName='Helvetica-Bold')
-                st_row = [Paragraph(SHORT_TERM_LABEL, st_label)] + \
-                         [f"{int(st_slice[c].sum()):,}" for c in pivot.columns]
-                if correct_col is not None:
-                    st_tot = int(st_slice['Total'].sum())
-                    st_row.append(f"{int(st_slice[correct_col].sum()) / st_tot * 100:.1f}%"
-                                  if st_tot else "-")
-                rows.append(st_row)
-                bold_rows = 2
+        # Monthly trend (by resolved date), bars of results + % Correct line
+        dated = qc_resolved.dropna(subset=['ResDate'])
+        if not dated.empty:
+            dated = dated.assign(_M=dated['ResDate'].dt.to_period('M'))
+            trend = dated.groupby(['_M', 'Status']).size().reset_index(name='Count')
+            months = sorted(trend['_M'].unique())
+            trend['MonthIdx'] = trend['_M'].map({m: i for i, m in enumerate(months)})
+            trend['Month'] = trend['_M'].dt.strftime('%b %Y')
+            trend = trend.drop(columns=['_M'])
+            story.append(KeepTogether([
+                Paragraph("Monthly trend", h_sub2),
+                sized_image(_qc_chart_png('trend', trend), 151 * mm, 70 * mm)]))
+            story.append(Spacer(1, 4))
 
-            n_val = len(headers) - 1
-            block = [
-                Paragraph(label, h_sub2),
-                sized_image(_qc_chart_png('bar', tidy), 151 * mm, 64 * mm),
-                styled_table(rows, [40 * mm] + [min(26, 128 / max(n_val, 1)) * mm] * n_val,
-                             total_row=True, bold_last_n=bold_rows),
-                Spacer(1, 6)]
-            # Keep the label with its chart, then let the table follow naturally -
-            # wrapping the whole block reserves more height than it needs and
-            # bumps the second level onto its own page.
-            story.append(KeepTogether(block[:2]))
-            story.append(KeepTogether(block[2:]))
+        tidy = qc_resolved.groupby(['Category', 'Status']).size().reset_index(name='Count')
+        pivot = tidy.pivot_table(index='Category', columns='Status',
+                                 values='Count', aggfunc='sum', fill_value=0)
+        pivot['Total'] = pivot.sum(axis=1)
+        correct_col = _correct_status_col(pivot.columns)
+        headers = ['Category'] + [str(c) for c in pivot.columns]
+        if correct_col is not None:
+            headers.append('% Correct')
+        h_cell_sm = ParagraphStyle('HCellSm2', parent=h_cell, fontSize=7.5, leading=9)
+        rows = [[Paragraph(h, h_cell_sm) for h in headers]]
+        for cat, r in pivot.iterrows():
+            row = [str(cat)] + [f"{int(v):,}" for v in r.tolist()]
+            if correct_col is not None:
+                tot = int(r['Total'])
+                row.append(f"{int(r[correct_col]) / tot * 100:.1f}%" if tot else "-")
+            rows.append(row)
+        totals = ['Total'] + [f"{int(pivot[c].sum()):,}" for c in pivot.columns]
+        if correct_col is not None:
+            grand = int(pivot['Total'].sum())
+            totals.append(f"{int(pivot[correct_col].sum()) / grand * 100:.1f}%" if grand else "-")
+        rows.append(totals)
+
+        bold_rows = 1
+        st_slice = _short_term_slice(pivot)
+        if st_slice is not None:
+            st_label = ParagraphStyle('STCell2', parent=styles['Normal'], fontSize=8,
+                                      leading=9.5, fontName='Helvetica-Bold')
+            st_row = [Paragraph(SHORT_TERM_LABEL, st_label)] + \
+                     [f"{int(st_slice[c].sum()):,}" for c in pivot.columns]
+            if correct_col is not None:
+                st_tot = int(st_slice['Total'].sum())
+                st_row.append(f"{int(st_slice[correct_col].sum()) / st_tot * 100:.1f}%"
+                              if st_tot else "-")
+            rows.append(st_row)
+            bold_rows = 2
+
+        n_val = len(headers) - 1
+        # Keep the label with its chart, then let the table follow on its own -
+        # wrapping the whole block reserves more height than it needs.
+        story.append(KeepTogether([
+            Paragraph("By category", h_sub2),
+            sized_image(_qc_chart_png('bar', tidy), 151 * mm, 64 * mm)]))
+        story.append(KeepTogether([
+            styled_table(rows, [28 * mm] + [min(26, 150 / max(n_val, 1)) * mm] * n_val,
+                         total_row=True, bold_last_n=bold_rows),
+            Spacer(1, 6)]))
 
     doc.build(story)
     buffer.seek(0)
@@ -2028,12 +2181,90 @@ def main():
                                     )
 
 
+                        qc_zone_col = next((c for c in qc_df.columns
+                                            if 'zone' in str(c).strip().lower()), None)
+
+                        # --- Zone-wise resolved L2 quality (after-image L2 column) ---
+                        st.markdown("---")
+                        st.markdown(f"### 🗺️ Zone-wise Resolved Quality Check - "
+                                    f"{_qc_lbl('L2', res_l2_col)}")
+                        if qc_zone_col is None:
+                            st.warning("⚠️ No zone column found in the QC sheet (a header containing "
+                                       "'Zone'), so the zone-wise view is unavailable.")
+                        else:
+                            zw_base = qc_cat_res.copy()          # Resolved At filled, selected period
+                            zw_base['_Zone'] = zw_base[qc_zone_col].astype(str).str.strip() \
+                                .replace({'': 'Zone not given', 'nan': 'Zone not given'})
+                            zw_zones = sorted(zw_base['_Zone'].unique(), key=_natural_zone_key)
+                            zc1, zc2 = st.columns(2)
+                            with zc1:
+                                zw_zone = st.selectbox("Zone", ["All"] + zw_zones, key="qc_zw_zone")
+                            zw_scope = zw_base if zw_zone == "All" else zw_base[zw_base['_Zone'] == zw_zone]
+                            with zc2:
+                                zw_cat = st.selectbox("Category",
+                                                      ["All"] + sorted(zw_scope['QC Category'].unique()),
+                                                      key="qc_zw_cat")
+                            if zw_cat != "All":
+                                zw_scope = zw_scope[zw_scope['QC Category'] == zw_cat]
+
+                            zw_pending = int(zw_scope[res_l2_col].isna().sum())
+                            zw_checked = zw_scope[zw_scope[res_l2_col].notna()
+                                                  & _not_evaluated_mask(zw_scope, res_l2_col)]
+                            st.caption(f"{'All zones' if zw_zone == 'All' else zw_zone}, "
+                                       f"{'all categories' if zw_cat == 'All' else zw_cat}: "
+                                       f"{len(zw_scope):,} resolved ticket(s), {len(zw_checked):,} checked, "
+                                       f"{zw_pending:,} pending QC. Resolved = '{qc_resolved_col}' filled; "
+                                       "follows the Year/Month filters (by resolved date). "
+                                       "'Not evaluated' is left out.")
+
+                            if zw_checked.empty:
+                                st.info("No checked resolved tickets for this zone and category.")
+                            else:
+                                zw_counts = zw_checked[res_l2_col].astype(str).str.strip() \
+                                    .value_counts().rename_axis('Status').reset_index(name='Count')
+                                zw_counts['%'] = (zw_counts['Count'] / zw_counts['Count'].sum() * 100).round(1)
+
+                                zp1, zp2 = st.columns([3, 2])
+                                with zp1:
+                                    zw_pie = alt.Chart(zw_counts).mark_arc(innerRadius=55).encode(
+                                        theta=alt.Theta('Count:Q'),
+                                        color=alt.Color('Status:N', legend=alt.Legend(
+                                            orient='bottom', title=None, labelFontSize=11,
+                                            labelLimit=0, columns=3)),
+                                        tooltip=['Status', 'Count', alt.Tooltip('%:Q', format='.1f')]
+                                    ).properties(height=330)
+                                    st.altair_chart(zw_pie, width="stretch")
+                                with zp2:
+                                    st.dataframe(zw_counts, width="stretch", hide_index=True,
+                                                 column_config={"%": st.column_config.NumberColumn(format="%.1f%%")})
+                                    zw_correct = _correct_status_col(zw_counts['Status'])
+                                    if zw_correct is not None:
+                                        n_cor = int(zw_counts.loc[zw_counts['Status'] == zw_correct, 'Count'].sum())
+                                        st.metric("% Correct", f"{n_cor / int(zw_counts['Count'].sum()) * 100:.1f}%")
+
+                                # Breakdown: every zone when Zone = All, else the zone's subcategories
+                                zw_rows, zw_row_label = (('_Zone', 'Zone') if zw_zone == "All"
+                                                         else ('QC Subcategory_', 'Subcategory'))
+                                if zw_rows == 'QC Subcategory_':
+                                    zw_checked = zw_checked.assign(
+                                        **{'QC Subcategory_': raw_cat.reindex(zw_checked.index)})
+                                zw_pivot = zw_checked.pivot_table(index=zw_rows, columns=res_l2_col,
+                                                                  aggfunc='size', fill_value=0)
+                                if zw_rows == '_Zone':
+                                    zw_pivot = zw_pivot.loc[sorted(zw_pivot.index, key=_natural_zone_key)]
+                                zw_pivot.index.name = zw_row_label
+                                zw_pivot.columns.name = None
+                                zw_pivot['Total'] = zw_pivot.sum(axis=1)
+                                zw_pc = _correct_status_col(zw_pivot.columns)
+                                if zw_pc is not None:
+                                    zw_pivot['% Correct'] = (zw_pivot[zw_pc] / zw_pivot['Total'] * 100).round(1)
+                                st.markdown(f"**{zw_row_label}-wise breakdown**")
+                                st.dataframe(zw_pivot, width="stretch",
+                                             column_config={"% Correct": st.column_config.NumberColumn(format="%.1f%%")})
+
                         # --- Monthly trend ---
                         st.markdown("---")
                         st.markdown("### 📈 Monthly Quality Check Trend")
-
-                        qc_zone_col = next((c for c in qc_df.columns
-                                            if 'zone' in str(c).strip().lower()), None)
                         tc1, tc2, tc3, tc4 = st.columns([1.3, 1, 1.4, 1.2])
                         with tc1:
                             trend_scope = st.radio("Tickets", ["Raised", "Resolved"],
@@ -2178,51 +2409,8 @@ def main():
                                 column_config={"% Correct": st.column_config.NumberColumn(format="%.1f%%")}
                             )
 
-                        # --- Reasons, broken down by subcategory ---
-                        st.markdown("---")
-                        st.markdown("##### 📝 Reasons for Resolved Quality Checks by Subcategory")
-
-                        # Reasons belong to the resolved check, so use the resolved tickets
-                        # (Resolved At filled, in the selected period).
-                        qc_reason_df = qc_cat_res.copy()
-                        qc_reason_df['QC Subcategory'] = raw_cat.replace(
-                            {'': 'Blank', 'nan': 'Blank', 'None': 'Blank'}
-                        )
-
-                        def _reason_counts(frame, col, label):
-                            s = frame[col].astype(str).str.strip()
-                            s = s[~s.str.lower().isin(['', 'nan', 'none', 'not evaluated', '-', 'na'])]
-                            out = s.value_counts().reset_index()
-                            out.columns = [label, 'Count']
-                            return out
-
-                        reason_cats = sorted(qc_reason_df['QC Category'].unique())
-                        chosen_cat = st.selectbox("Category", reason_cats, key="qc_reason_cat")
-                        cat_scope = qc_reason_df[qc_reason_df['QC Category'] == chosen_cat]
-
-                        subs_with_reasons = 0
-                        for sub in sorted(cat_scope['QC Subcategory'].unique()):
-                            sub_df = cat_scope[cat_scope['QC Subcategory'] == sub]
-                            l1_sub = _reason_counts(sub_df, res_l1_rsn, _qc_lbl('L1 Reason', res_l1_rsn))
-                            l2_sub = _reason_counts(sub_df, res_l2_rsn, _qc_lbl('L2 Reason', res_l2_rsn))
-                            if l1_sub.empty and l2_sub.empty:
-                                continue
-                            subs_with_reasons += 1
-                            st.markdown(f"**{sub}** — {len(sub_df):,} ticket(s)")
-                            rc1, rc2 = st.columns(2)
-                            with rc1:
-                                if l1_sub.empty:
-                                    st.caption("No L1 reasons recorded.")
-                                else:
-                                    st.dataframe(l1_sub, width="stretch", hide_index=True)
-                            with rc2:
-                                if l2_sub.empty:
-                                    st.caption("No L2 reasons recorded.")
-                                else:
-                                    st.dataframe(l2_sub, width="stretch", hide_index=True)
-
-                        if subs_with_reasons == 0:
-                            st.info(f"No quality-check reasons recorded for any subcategory under {chosen_cat}.")
+                        # (The reasons-by-subcategory section was removed in Dec 2026: the
+                        # reason columns are free text and need standardising in the sheet first.)
 
                         # --- PDF export of the whole QC module ---
                         st.markdown("---")
@@ -2248,9 +2436,58 @@ def main():
                             st.caption(f"The report will be labelled: {qc_pdf_period}")
 
                         try:
-                            qc_pdf_bytes = build_qc_pdf(qc_scopes_data, qc_report_date, qc_city_name,
+                            # The report carries L2 only (before-image L2 / after-image L2),
+                            # so the scopes drop their "(L2)" tag.
+                            pdf_scopes = [dict(sc, title=sc['title'].replace(' (L2)', ''))
+                                          for sc in qc_scopes_data if '(L2)' in sc['title']]
+
+                            # Monthly trend: resolved tickets, every month, by resolved date
+                            pdf_tr = qc_cat_all[qc_cat_all['_IsResolved']
+                                                & qc_cat_all[res_l2_col].notna()
+                                                & _not_evaluated_mask(qc_cat_all, res_l2_col)]
+                            pdf_tr = pdf_tr.assign(_M=pdf_tr['_ResDate'].dt.to_period('M')) \
+                                .dropna(subset=['_M'])
+                            pdf_trend = (pdf_tr.groupby(['_M', res_l2_col]).size()
+                                         .reset_index(name='Count')
+                                         .rename(columns={res_l2_col: 'Status'}))
+                            pdf_months = sorted(pdf_trend['_M'].unique())
+                            pdf_trend['MonthIdx'] = pdf_trend['_M'].map(
+                                {m: i for i, m in enumerate(pdf_months)})
+                            pdf_trend['Month'] = pdf_trend['_M'].dt.strftime('%b %Y')
+                            pdf_trend = pdf_trend.drop(columns=['_M'])
+
+                            # Zone-wise tables: resolved tickets in the selected period
+                            pdf_zone_tables = {}
+                            if qc_zone_col is not None:
+                                pz = qc_cat_res[qc_cat_res[res_l2_col].notna()
+                                                & _not_evaluated_mask(qc_cat_res, res_l2_col)].copy()
+                                pz['_Zone'] = pz[qc_zone_col].astype(str).str.strip() \
+                                    .replace({'': 'Zone not given', 'nan': 'Zone not given'})
+                                pz_status_order = pz[res_l2_col].value_counts().index.tolist()
+
+                                pz_all_zones = sorted(pz['_Zone'].unique(), key=_natural_zone_key)
+
+                                def _zone_pivot(frame):
+                                    zp = frame.pivot_table(index='_Zone', columns=res_l2_col,
+                                                           aggfunc='size', fill_value=0)
+                                    zp = zp.reindex(columns=[c for c in pz_status_order if c in zp.columns])
+                                    # every zone in every table (0s included), so tables line up
+                                    zp = zp.reindex(index=pz_all_zones, fill_value=0)
+                                    zp.index.name, zp.columns.name = None, None
+                                    return zp
+
+                                if not pz.empty:
+                                    pdf_zone_tables["All categories"] = _zone_pivot(pz)
+                                    cats = sorted(c for c in pz['QC Category'].unique() if c != 'Others')
+                                    if 'Others' in pz['QC Category'].unique():
+                                        cats.append('Others')
+                                    for zc in cats:
+                                        pdf_zone_tables[zc] = _zone_pivot(pz[pz['QC Category'] == zc])
+
+                            qc_pdf_bytes = build_qc_pdf(pdf_scopes, qc_report_date, qc_city_name,
                                                         period_label=qc_pdf_period,
-                                                        resolved_status_label=None)
+                                                        resolved_status_label=None,
+                                                        trend=pdf_trend, zone_tables=pdf_zone_tables)
                             st.download_button(
                                 "📄 Download QC Report (PDF)",
                                 data=qc_pdf_bytes,
@@ -3007,15 +3244,13 @@ def main():
                                     type="primary"
                                 )
                             with dl2:
-                                qc_splits = load_qc_resolved_split(cat_map)
-                                if not qc_splits:
+                                qc_resolved = load_qc_resolved_l2(cat_map)
+                                if qc_resolved is None:
                                     st.caption("ℹ️ Quality check data unavailable - the detailed report "
                                                "will be produced without the QC section.")
                                 detailed_bytes = build_detailed_pdf(
                                     cat_table, zone_tables, report_date, city_name,
-                                    qc_splits=qc_splits,
-                                    qc_status_label="every ticket with an after-image QC result "
-                                                    "(ticket status not used)"
+                                    qc_resolved=qc_resolved
                                 )
                                 st.download_button(
                                     "📘 Download Detailed Report (PDF)",

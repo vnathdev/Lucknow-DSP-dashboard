@@ -117,8 +117,8 @@ avoids needing a browser renderer on Streamlit Cloud).
 | Function | Button lives in | Contents |
 |---|---|---|
 | `build_summary_pdf` | Summary Report | Category table + per-category zone tables |
-| `build_detailed_pdf` | Summary Report | Raised/closed share donuts, the summary tables, resolved QC split by category |
-| `build_qc_pdf` | Quality Check Status | Completion status, four distribution donuts, category breakdowns |
+| `build_detailed_pdf` | Summary Report | Raised/closed share donuts; the summary tables with a **Quality %** column at the end (category table, Total row = overall; each category's zone table); then resolved QC, **L2 only** (Dec 2026): monthly trend (bars + % Correct line) and the category split |
+| `build_qc_pdf` | Quality Check Status | **L2 only, unlabelled as L2** (L1 dropped Dec 2026): resolved monthly trend (bars + % Correct line, by Resolved At, all months) first, completion status, Raised/Resolved donut + category breakdown, then zone-wise resolved tables (all categories, then one per category; zones × Col T results) |
 | `build_caaqm_pdf` | CAAQM Focus Survey | Overall + station-wise + zone-wise status, then per station a street map, a category-wise table and zone-by-zone subcategory tables (no AQI) |
 
 The Focus Survey PDF follows the view's date range and overlap toggle but not the
@@ -131,8 +131,12 @@ tiles can't be fetched. Draw the circle as a `Line`, not a filled `Polygon`:
 staticmap paints polygon fills over the markers and hides them. First build takes
 about 20–30 s; a cached rebuild takes about 6 s.
 
-Shared helpers: `_qc_chart_png(kind, data, title)` renders `'donut'` or `'bar'`
-(bars are always % of category, y-axis fixed 0–100); `_add_total_row`;
+Shared helpers: `_qc_chart_png(kind, data, title)` renders `'donut'`, `'bar'`
+(bars are always % of category, y-axis fixed 0–100) or `'trend'` (Month/MonthIdx/
+Status/Count; % of month + % Correct line). Each status has a fixed colour
+(`QC_STATUS_COLORS`: Correct green, Incorrect red, WIP amber…) in every chart;
+before that, colours were assigned by order and Correct changed colour between
+charts in the same report; `_add_total_row`;
 `_correct_status_col`; `_short_term_slice`; `_status_summary(frame, group_col, label)`
 (Raised/Closed/SFA/Pending/% Closure, also used by `build_summary_tables`).
 
@@ -151,6 +155,10 @@ Shared helpers: `_qc_chart_png(kind, data, title)` renders `'donut'` or `'bar'`
   section so its heading is never stranded at a page foot.
 - Header cells are wrapped in `Paragraph` so long labels break onto two lines
   instead of spilling into the neighbouring column.
+- Quality % in the detailed report = % Correct of `load_qc_resolved_l2()` rows (`_quality_pct`),
+  matched to the dump's categories/zones through `norm_key`. Its base (Resolved At in
+  the QC sheet) differs from the table's 'Closed' (status in the dump), so a zone
+  can show Closed 0 but a Quality %.
 - `_correct_status_col()` matches `'correct'` **exactly** — a substring match
   would swallow `'Incorrect'`.
 
@@ -160,7 +168,7 @@ Shared helpers: `_qc_chart_png(kind, data, title)` renders `'donut'` or `'bar'`
   (before/after/reason + L1/L2): Before image L1/L2 = Raised, After image L1/L2 =
   Resolved. They used to be fixed positions 17–22; the sheet lost a column and
   every read was silently shifted one to the right (Dec 2026). Missing headers
-  produce an error naming them. `load_qc_resolved_split()` uses the same helper.
+  produce an error naming them. `load_qc_resolved_l2()` uses the same helper.
 - **Monthly Quality Check Trend** (between the category tables and the reasons):
   filters Raised/Resolved, L1/L2, Category, Zone (zone column found by header
   `zone`). Months are by creation date (Raised) or `Resolved At` (Resolved). It ignores the Year/Month filters
@@ -168,10 +176,11 @@ Shared helpers: `_qc_chart_png(kind, data, title)` renders `'donut'` or `'bar'`
   A black **% Correct** line (Correct ÷ all checked that month) is layered over
   the bars: shared 0–100 axis in % mode, its own right-hand axis in count mode.
   The line carries an explicit `order` (month index): month labels sort
-  alphabetically otherwise. Not in the QC PDF.
+  alphabetically otherwise. Both PDFs carry a resolved-only version of it
+  (`_qc_chart_png('trend', …)`).
 - The QC sheet has thousands of **padding rows** below the data (no issue number,
   no date). `drop_empty_qc_rows()` removes them (keyed on the `Issue Number`
-  header) in both the view and `load_qc_resolved_split()`; counted as tickets
+  header) in both the view and `load_qc_resolved_l2()`; counted as tickets
   they inflated Raised pending by ~5,000 (Dec 2026).
 - **Pending QC is counted directly, never as universe − completed.** Raised
   pending = blank before-image cell. Resolved pending = `Resolved At` filled
@@ -189,15 +198,26 @@ Shared helpers: `_qc_chart_png(kind, data, title)` renders `'donut'` or `'bar'`
   `find_resolved_at_col()`; falls back to the after-image link with a warning.
   Results come from S/T for those tickets (`Not evaluated` excluded); pending =
   Resolved At filled and S/T blank. Applies to the donuts, category tables,
-  reasons, trend, QC PDF and `load_qc_resolved_split()`.
+  reasons, trend, QC PDF and `load_qc_resolved_l2()`.
   - The "Resolved ticket status" filter (Closed / SFA / both) was removed: the team
     doesn't always update the status column. Don't reintroduce it.
   - Period filters date **raised** tickets by `Created At` and **resolved** ones
     by `Resolved At`, matching Monthly Trend Analysis.
   - Sheet dates mix `30-10-2026 07:16` and `06-11-26 03:32`; parse with
     `parse_sheet_dates()` (`format='mixed'`), or the 2-digit-year rows are lost.
-- Those filters apply to the category breakdowns and reasons, **not** to the four
+- Those filters apply to the category breakdowns, **not** to the four
   donuts or the completion counts above them. The PDF prints a note saying so.
+- **Zone-wise Resolved Quality Check (Col T)**, between the category tables and
+  the trend: Zone filter first, then Category (options narrow to that zone),
+  both "All" by default. Donut + status table + % Correct for after-image L2 on
+  resolved tickets (Resolved At filled, Year/Month by resolved date), then a
+  breakdown by zone (Zone = All) or by subcategory (one zone picked).
+- **No reasons section (removed Dec 2026).** Reason columns U/V are free text, so
+  per-reason counts were almost all 1; Vishnu will standardise them in the sheet
+  first. When it comes back, remember: a reason can explain the *before*-image
+  check (e.g. "Raised in wrong category" → the right category), so don't limit it
+  to resolved tickets (that dropped 55 of 67 reasons, incl. all of Pothole's); use
+  Col V (L2) only; group case/whitespace-insensitively.
 - Resolved tables carry a `Short-term (Sanitation + Malba)` row: pooled counts
   with % Correct recomputed from the pooled totals, not an average of the two
   rates.
@@ -214,7 +234,7 @@ Shared helpers: `_qc_chart_png(kind, data, title)` renders `'donut'` or `'bar'`
 
 ## Known rough edges
 
-- `load_qc_resolved_split()` re-reads and re-derives the QC sheet independently of
+- `load_qc_resolved_l2()` (detailed report) re-reads and re-derives the QC sheet independently of
   the Quality Check view, so the two could drift if detection logic changes in
   one place only.
 - No tests. Verification so far has been manual: run the app, download each PDF,
