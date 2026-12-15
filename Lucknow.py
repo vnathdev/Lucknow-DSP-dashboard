@@ -206,6 +206,9 @@ def build_summary_tables(df, as_of_date=None):
     zone_tables = {}
     if COL_ZONE in data.columns:
         for category in cat_table['Category']:
+            # No zone table for 'Others' (stray tickets; it stays in the category table)
+            if str(category).strip().lower() == 'others':
+                continue
             cat_rows = data[data['MainCategory'] == category]
             zt = summarise(cat_rows, COL_ZONE, 'Zone')
             zt = zt.sort_values('Zone', key=lambda s: s.map(_natural_zone_key)).reset_index(drop=True)
