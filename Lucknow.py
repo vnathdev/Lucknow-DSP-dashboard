@@ -3399,6 +3399,19 @@ def main():
                                     dk2.metric("Tickets Raised", f"{len(dw_df):,}")
                                     dk3.metric("Days in Month", days_in_month)
 
+                                    # Productivity = tickets per surveyor per day worked, pooled
+                                    # (total tickets / total surveyor-days), not a mean of rates.
+                                    survey_days = dw_df['SurveyDate'].nunique()
+                                    surveyor_days = int(days_table['Days Worked'].sum())
+                                    dp1, dp2, dp3 = st.columns(3)
+                                    dp1.metric("Survey Days in Month", survey_days,
+                                               help="Distinct dates on which any surveyor raised a ticket.")
+                                    dp2.metric("Avg Tickets / Surveyor / Day",
+                                               f"{len(dw_df) / surveyor_days:.1f}" if surveyor_days else "–",
+                                               help="Total tickets ÷ total surveyor-days worked.")
+                                    dp3.metric("Avg Days Worked / Surveyor",
+                                               f"{surveyor_days / len(days_table):.1f}" if len(days_table) else "–")
+
                                     st.dataframe(days_table, width="stretch")
 
                                     st.download_button(
